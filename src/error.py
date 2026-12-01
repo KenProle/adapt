@@ -90,8 +90,12 @@ MAX_SEARCH = 1000000
 # is skipped: one endpoint that always times out mustn't stall the scan...
 MAX_FAILURES_IN_A_ROW = 20
 # ...and after this many pages in a row on which every request failed, ZAP or
-# the target has probably gone, so err_002 stops
+# the target has probably gone, so err_002 stops (unless a page's unmodified
+# request still answers)...
 MAX_FAILED_PAGES_IN_A_ROW = 3
+# ...and if that happens this many times with no page answering in between, a
+# cache or proxy is probably answering for a dead backend, so it stops anyway
+MAX_RESENDS_IN_A_ROW = 3
 
 # A PHP error: its level, then its message, then the file and line, as in
 # "<b>Warning</b>: mysqli_query(): ... in <b>/var/www/x.php</b> on line <b>12</b>".
@@ -197,13 +201,19 @@ class error_suite():
 		# be one dead section of the site: before stopping, this is sent
 		# again, and if it still answers, testing goes on
 		self.last_answered = None
+		# The unmodified request of the last page attacked, re-sent instead
+		# when no page has answered yet
+		self.last_tried = None
 		self.went_on = 0
+		self.resends_in_a_row = 0   # re-sends that answered with no page answering since
 		self.analysis_failures = 0  # errors in err_002's own checks or report
 
-	def __still_answering(self):
+	def __still_answering(self, request):
+		# A proxy's 502 or 503 isn't the application answering
 		try:
-			resp = self.zapper.send_request(self.last_answered)
-			return status_code(resp.get('responseHeader')) is not None
+			resp = self.zapper.send_request(request)
+			status = status_code(resp.get('responseHeader'))
+			return status is not None and status < 500
 		except Exception:
 			return False
 
@@ -211,8 +221,10 @@ class error_suite():
 		# Checked before the next page, so "stopped" means something was
 		# actually skipped
 		if(self.failed_pages_in_a_row >= MAX_FAILED_PAGES_IN_A_ROW):
-			if(self.last_answered is not None and self.__still_answering()):
+			probe = self.last_answered or self.last_tried
+			if(self.resends_in_a_row < MAX_RESENDS_IN_A_ROW and probe is not None and self.__still_answering(probe)):
 				self.went_on += 1
+				self.resends_in_a_row += 1
 				self.failed_pages_in_a_row = 0
 			else:
 				self.stopped = True
@@ -243,6 +255,9 @@ class error_suite():
 	@staticmethod
 	def __describe(req, param):
 		path = re.split(r"[?;#]", req.path, maxsplit=1)[0]
+		# ASP.NET cookieless sessions put session IDs and auth tickets in a
+		# path segment: /(S(id))/ or /(A(anon)S(id)F(ticket))/, of any length
+		path = "/".join("(...)" if s.startswith("(") and s.endswith(")") else s for s in path.split("/"))
 		return "{} {} (parameter {})".format(req.verb, path, param)
 
 	#
@@ -306,11 +321,14 @@ class error_suite():
 		if( cut_short ):
 			self.pages_cut_short += 1
 		# A page counts toward the stop only if requests were sent and none answered
+		unmodified = ref_zapmsg['requestHeader'] + ref_zapmsg['requestBody']
 		if( sent and not answered ):
 			self.failed_pages_in_a_row += 1
+			self.last_tried = unmodified
 		elif( answered ):
 			self.failed_pages_in_a_row = 0
-			self.last_answered = ref_zapmsg['requestHeader'] + ref_zapmsg['requestBody']
+			self.resends_in_a_row = 0
+			self.last_answered = unmodified
 		return report_list
 
 
@@ -349,7 +367,9 @@ class error_suite():
 			from owasp_suite import create_report
 			parts = []
 			if(self.stopped):
-				parts.append("stopped after {} pages in a row on which every request failed and no earlier page answered again, so the remaining pages weren't tested".format(MAX_FAILED_PAGES_IN_A_ROW))
+				parts.append("stopped after {} pages in a row on which every request failed and {}, so the remaining pages weren't tested".format(MAX_FAILED_PAGES_IN_A_ROW,
+					"a page re-sent unmodified had kept answering {} times with no attack answered".format(MAX_RESENDS_IN_A_ROW) if self.resends_in_a_row >= MAX_RESENDS_IN_A_ROW
+					else "a page re-sent unmodified didn't answer with a status below 500"))
 			if(self.went_on):
 				parts.append("{} time(s) {} pages in a row failed but the target still answered, so testing went on".format(self.went_on, MAX_FAILED_PAGES_IN_A_ROW))
 			if(self.pages_cut_short):

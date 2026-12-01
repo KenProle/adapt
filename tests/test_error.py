@@ -386,7 +386,8 @@ class TestFailures(ErrorTestBase):
 		# 3 parameters x 10 attacks per page: each page is cut short at 20
 		zap = FakeZap(respond, [message("/p{}?a=1&b=2&c=3".format(i)) for i in range(10)])
 		reports = error.error_suite(ARGS, zap).run()
-		self.assertEqual(len(zap.sent), error.MAX_FAILED_PAGES_IN_A_ROW * error.MAX_FAILURES_IN_A_ROW)
+		# plus one re-send of the last page's unmodified request, which fails too
+		self.assertEqual(len(zap.sent), error.MAX_FAILED_PAGES_IN_A_ROW * error.MAX_FAILURES_IN_A_ROW + 1)
 		self.assertEqual(len(reports), 1)
 		self.assertIn("stopped after 3 pages", reports[0]["basic_description"])
 		self.assertIn("3 page(s) cut short", reports[0]["basic_description"])
@@ -432,6 +433,64 @@ class TestFailures(ErrorTestBase):
 		self.assertFalse(suite.stopped)
 		self.assertTrue(any(r.startswith("GET /p?") for r in zap.sent))
 		self.assertIn("1 time(s) 3 pages in a row failed but the target still answered", reports[-1]["basic_description"])
+
+	def test_failing_first_pages_do_not_stop_the_run_while_the_target_answers(self):
+		# Code re-review 5, finding 1: no page has answered yet, so the last
+		# page's own unmodified request is re-sent
+		def respond(line):
+			if line.split()[1].startswith("/slow") and params(line).get("q") != "1":
+				raise Exception("timeout")
+			return response(200, "ok")
+		pages = [message("/slow{}?q=1".format(i)) for i in range(3)] + [message("/p?a=1")]
+		zap = FakeZap(respond, pages)
+		suite = error.error_suite(ARGS, zap)
+		suite.run()
+		self.assertFalse(suite.stopped)
+		self.assertTrue(any(r.startswith("GET /p?") for r in zap.sent))
+
+	def test_a_proxy_error_on_the_re_send_stops_the_run(self):
+		# Code re-review 5, finding 3
+		state = {"down": False}
+		def respond(line):
+			if state["down"]:
+				if params(line).get("a") == "1":
+					return response(503, "Service Unavailable")
+				raise Exception("timeout")
+			if line.split()[1].startswith("/last"):
+				state["down"] = True
+			return response(200, "ok")
+		pages = [message("/last?a=1")] + [message("/p{}?a=1".format(i)) for i in range(6)]
+		suite = error.error_suite(ARGS, FakeZap(respond, pages))
+		reports = suite.run()
+		self.assertTrue(suite.stopped)
+		self.assertIn("didn't answer with a status below 500", reports[-1]["basic_description"])
+
+	def test_stops_after_re_sends_in_a_row_with_no_page_answering(self):
+		# Code re-review 5, finding 3: a cache answers the re-sent page but
+		# nothing else
+		state = {"dead": False}
+		def respond(line):
+			if line.split()[1].startswith("/ok") and (params(line).get("a") == "1" or not state["dead"]):
+				return response(200, "ok")
+			state["dead"] = True
+			raise Exception("timeout")
+		pages = [message("/ok?a=1")] + [message("/dead{}?a=1".format(i)) for i in range(20)]
+		suite = error.error_suite(ARGS, FakeZap(respond, pages))
+		reports = suite.run()
+		self.assertTrue(suite.stopped)
+		self.assertEqual(suite.went_on, error.MAX_RESENDS_IN_A_ROW)
+		self.assertIn("kept answering 3 times", reports[-1]["basic_description"])
+
+	def test_failure_text_has_no_cookieless_session_id(self):
+		# Code re-review 5, finding 4
+		def respond(line):
+			raise Exception("down")
+		for path in ["/(S(kx3f9aSECRET))/search.aspx", "/(A(anonSECRET)S(sessSECRET)F(formsSECRET))/search.aspx",
+				"/(F({}SECRET))/search.aspx".format("x" * 300)]:
+			reports = error.error_suite(ARGS, FakeZap(respond, [message(path + "?q=1")])).run()
+			text = reports[-1]["basic_description"]
+			self.assertNotIn("SECRET", text, path)
+			self.assertIn("GET /(...)/search.aspx", text)
 
 	def test_stops_when_the_target_no_longer_answers(self):
 		state = {"down": False}
