@@ -23,7 +23,7 @@ try:
 	from welch import welch_ttest
 	import itertools, math, os, errno, json, signal, socket, ssl, sys, traceback
 	from aprint import aprint
-	from urllib.parse import urlparse
+	from urllib.parse import urldefrag, urlparse
 	from difflib import SequenceMatcher
 	from wig.wig import wig
 	# wig's HTMLStripper breaks on newer Pythons (issue #8)
@@ -44,6 +44,15 @@ except Exception as e:
 	sys.exit(1)
 
 from pprint import pprint
+
+# A URL in nmap's error-pages output: URL characters only, ending at whitespace
+# or the end of the text. A URL with any other character in it (such as "\" or
+# "<") is skipped whole rather than cut short, so the "@"/"\" filter in
+# config_002 still sees it and a shortened URL is never fetched. A match must
+# also start at whitespace or the start of the text: with only the end check,
+# a long run of "http://http://...<" from a hostile target would make the
+# regex backtrack from every "http://" in it (quadratic time).
+NMAP_ERROR_URL_PATTERN = r"(?<!\S)https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+(?=\s|$)"
 
 def __type_check(val, t):
 	if(type(val) == t):
@@ -370,13 +379,15 @@ class owasp_suite():
 			# host: nmap's output has other URLs too (its banner links to
 			# https://nmap.org), and ADAPT must not fetch third-party sites.
 			section = nmap_results.split("Found the following error pages", 1)[1]
-			found = re.findall(r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\(\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+', section)
+			found = re.findall(NMAP_ERROR_URL_PATTERN, section)
 			urls = []
 			for u in found:
 				# "@" (userinfo) and "\" make Python's urlparse and the requests
 				# fallback disagree about the host, so skip such URLs
 				if ("@" in u or "\\" in u):
 					continue
+				# Fetching drops the fragment, so /a#top and /a#x are one page
+				u = urldefrag(u).url
 				try:
 					if (urlparse(u).hostname == host and u not in urls):
 						urls.append(u)
@@ -1001,4 +1012,3 @@ class owasp_suite():
 		for s in sessions:
 			self.get_cookies_cache.append(s[1][1])
 		return self.__get_cookies(num)
-

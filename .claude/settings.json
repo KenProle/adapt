@@ -1,0 +1,12 @@
+{
+  "extraKnownMarketplaces": {
+    "kenprole-plugins": {
+      "source": { "source": "github", "repo": "KenProle/claude-plugins" }
+    }
+  },
+  "enabledPlugins": {
+    "dev-workflow@kenprole-plugins": true,
+    "sec-context@kenprole-plugins": true,
+    "trim-reaper@kenprole-plugins": true
+  }
+}
