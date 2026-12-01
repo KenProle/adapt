@@ -46,6 +46,15 @@ class NmapErrorUrlsTest(unittest.TestCase):
 			with self.subTest(text=text):
 				self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, text), [])
 
+	def test_long_crafted_run_is_fast(self):
+		# Without the start anchor this takes minutes (quadratic backtracking);
+		# with it, milliseconds. A regression shows up as a hung test run.
+		text = "|   " + "http://" * 40000 + "<\n"
+		self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, text), [])
+
+	def test_url_glued_to_other_text_is_skipped(self):
+		self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, "x:http://example.test/a\n"), [])
+
 	def test_finds_each_url_in_nmap_output(self):
 		section = (": \n|   \n|   Error Code: 404\n|_  http://example.test:8080/missing\n"
 			"|   Error Code: 500\n|   http://example.test:8080/a?b=1#top\n")

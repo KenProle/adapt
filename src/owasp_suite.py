@@ -48,8 +48,11 @@ from pprint import pprint
 # A URL in nmap's error-pages output: URL characters only, ending at whitespace
 # or the end of the text. A URL with any other character in it (such as "\" or
 # "<") is skipped whole rather than cut short, so the "@"/"\" filter in
-# config_002 still sees it and a shortened URL is never fetched.
-NMAP_ERROR_URL_PATTERN = r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+(?=\s|$)"
+# config_002 still sees it and a shortened URL is never fetched. A match must
+# also start at whitespace or the start of the text: with only the end check,
+# a long run of "http://http://...<" from a hostile target would make the
+# regex backtrack from every "http://" in it (quadratic time).
+NMAP_ERROR_URL_PATTERN = r"(?<!\S)https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+(?=\s|$)"
 
 def __type_check(val, t):
 	if(type(val) == t):
