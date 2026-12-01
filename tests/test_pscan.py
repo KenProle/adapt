@@ -188,6 +188,14 @@ class PscanProgressTest(unittest.TestCase):
 		self.assertNotIn("secret", self.stderr)
 		self.assertNotIn("secret", str(self.messages))
 
+	def test_http_errors_name_the_status_but_not_the_message(self):
+		# a 403 usually means a wrong api_key; the status says so without the text (#104 review)
+		err = zap_interface.urllib.error.HTTPError("http://zap/", 403, "secret target detail", {}, None)
+		self.addCleanup(err.close)   # the stand-in read raises it without the real read's close
+		self.run_pscan([10, err, err, err])
+		self.assert_stopped_early("could not be read 3 times in a row", "(HTTPError 403)")
+		self.assertNotIn("secret", self.stderr)
+
 	def test_non_numeric_reads_stop_the_loop(self):
 		self.run_pscan([10, "None", "None", "None"])
 		self.assertEqual(self.reads, 4)
@@ -242,6 +250,8 @@ class ReadRecordsToScanTest(unittest.TestCase):
 		class Opener:
 			def open(self, req, timeout=None):
 				calls.append((req, timeout))
+				if isinstance(body, BaseException):
+					raise body
 				return FakeResponse(body)
 		handlers = []
 		def build_opener(*h):
@@ -267,6 +277,13 @@ class ReadRecordsToScanTest(unittest.TestCase):
 		self.assertEqual(req.get_header("X-zap-api-key"), "k3y")
 		self.assertEqual(len(handlers), 1)
 		self.assertEqual(handlers[0].proxies, {})
+
+	def test_an_error_status_is_closed_and_raised(self):
+		fp = io.BytesIO(b"error page")
+		err = zap_interface.urllib.error.HTTPError("http://zap/", 500, "x", {}, fp)
+		with self.assertRaises(zap_interface.urllib.error.HTTPError):
+			self.read(err)
+		self.assertTrue(fp.closed)
 
 	def test_unexpected_answers_raise(self):
 		for body in (b'{"recordsToScan":"many"}', b'{"other":"1"}', b"not json", b'{"recordsToScan":"' + b"1" * 2000 + b'"}'):

@@ -226,7 +226,9 @@ class AdaptZap():
 			self.printer.aprint("ZAP shutdown request failed: {}".format(e), 1)
 			return False
 
-	# Longest wait for one read of the passive scan backlog (#104 review)
+	# Idle timeout for one read of the passive scan backlog (#104 review): urllib
+	# restarts it whenever data arrives, so it stops a ZAP that doesn't answer,
+	# not one that answers a byte at a time
 	PSCAN_READ_TIMEOUT = 30
 
 	def _read_records_to_scan(self, timeout):
@@ -236,7 +238,14 @@ class AdaptZap():
 		url = "{}:{}/JSON/pscan/view/recordsToScan/".format(self.host, self.port)
 		req = urllib.request.Request(url, headers={"X-ZAP-API-Key": self.api_key})
 		no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-		with no_proxy.open(req, timeout=timeout) as resp:
+		try:
+			resp = no_proxy.open(req, timeout=timeout)
+		except urllib.error.HTTPError as e:
+			# an error status raises before there is a response to close; close
+			# it here, as __wait_for_api does
+			e.close()
+			raise
+		with resp:
 			# the answer is {"recordsToScan": "<n>"}; anything much longer isn't it
 			return int(json.loads(resp.read(1000).decode("utf-8"))["recordsToScan"])
 
@@ -449,11 +458,15 @@ class AdaptZap():
 			except Exception as e:
 				# A busy ZAP can fail or time out on one read: retry, within the
 				# limits below.
-				# Only the type name: the text could carry data from the target.
+				# Only the type name, and ZAP's HTTP status (403 is usually a wrong
+				# api_key): the text could carry data from the target.
 				remaining = None
 				failed_reads += 1
 				if(failed_reads >= max_failed_reads):
-					stop_reason = "the number of records left could not be read "+str(failed_reads)+" times in a row ("+type(e).__name__+")"
+					cause = type(e).__name__
+					if(isinstance(e, urllib.error.HTTPError) and isinstance(e.code, int)):
+						cause += " "+str(e.code)
+					stop_reason = "the number of records left could not be read "+str(failed_reads)+" times in a row ("+cause+")"
 					break
 			if(remaining is not None and remaining <= 0):
 				break
