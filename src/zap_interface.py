@@ -33,6 +33,12 @@ LOGOUT_WORD = ("(?:(?<![A-Za-z])(?i:(?:log|sign)[-_]?o(?:ut|ff))"
 	"|(?<=[a-z])(?:L(?i:og)|S(?i:ign))[-_]?(?i:o(?:ut|ff)))(?![a-z])")
 
 
+def minutes(seconds):
+	"""A whole number of minutes for messages: "1 minute", "10 minutes"."""
+	n = seconds // 60
+	return str(n)+(" minute" if n == 1 else " minutes")
+
+
 def logout_exclusions(context):
 	"""Java regexes (ZAP matches context exclusions against the whole URL) for
 	logout URLs under the context. Following a logout link ends the logged-in
@@ -219,6 +225,29 @@ class AdaptZap():
 		except Exception as e:
 			self.printer.aprint("ZAP shutdown request failed: {}".format(e), 1)
 			return False
+
+	# Idle timeout for one read of the passive scan backlog (#104 review): urllib
+	# restarts it whenever data arrives, so it stops a ZAP that doesn't answer,
+	# not one that answers a byte at a time
+	PSCAN_READ_TIMEOUT = 30
+
+	def _read_records_to_scan(self, timeout):
+		# zapv2's own call has no timeout, so a ZAP that holds the connection
+		# open without answering would block pscan() past all its limits; call
+		# the API directly, with one, as __api_shutdown does
+		url = "{}:{}/JSON/pscan/view/recordsToScan/".format(self.host, self.port)
+		req = urllib.request.Request(url, headers={"X-ZAP-API-Key": self.api_key})
+		no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+		try:
+			resp = no_proxy.open(req, timeout=timeout)
+		except urllib.error.HTTPError as e:
+			# an error status raises before there is a response to close; close
+			# it here, as __wait_for_api does
+			e.close()
+			raise
+		with resp:
+			# the answer is {"recordsToScan": "<n>"}; anything much longer isn't it
+			return int(json.loads(resp.read(1000).decode("utf-8"))["recordsToScan"])
 
 	def close_zap_process(self):
 		# Used when startup fails: stop the ZAP we launched, whatever close_on_finish says
@@ -411,18 +440,69 @@ class AdaptZap():
 		scanned = 0
 		previous = None
 		shown = 0   # new records can lower the share done; don't move the bar back
+		# Don't wait forever on a wedged ZAP, or on records that arrive as fast as
+		# they are scanned: stop when the count hasn't gone down for a while, after
+		# an overall cap, or when it can't be read several times in a row. 0 turns
+		# either time limit off.
+		zap_opts = self.args["zap_general"] if "zap_general" in self.args else {}
+		stall_limit = 60 * zap_opts.get("pscan_stall_minutes", 10)
+		max_wait = 60 * zap_opts.get("pscan_max_minutes", 60)
+		max_failed_reads = 3
+		started = progressed_at = time.monotonic()
+		failed_reads = 0
+		stop_reason = None
 		while(True):
-			remaining = int(self.zap.pscan.records_to_scan)
-			if(remaining <= 0):
+			try:
+				remaining = self._read_records_to_scan(self.PSCAN_READ_TIMEOUT)
+				failed_reads = 0
+			except Exception as e:
+				# A busy ZAP can fail or time out on one read: retry, within the
+				# limits below.
+				# Only the type name, and ZAP's HTTP status (403 is usually a wrong
+				# api_key): the text could carry data from the target.
+				remaining = None
+				failed_reads += 1
+				if(failed_reads >= max_failed_reads):
+					cause = type(e).__name__
+					if(isinstance(e, urllib.error.HTTPError) and isinstance(e.code, int)):
+						cause += " "+str(e.code)
+					stop_reason = "the number of records left could not be read "+str(failed_reads)+" times in a row ("+cause+")"
+					break
+			if(remaining is not None and remaining <= 0):
 				break
-			if(previous is not None):
-				scanned += max(0, previous - remaining)
-			previous = remaining
-			shown = max(shown, 100 * scanned / (scanned + remaining))
-			if(self.args["adapt_general"]["verbose"]):bar.update(shown)
+			now = time.monotonic()
+			# Any drop since the last read is progress, even after the backlog
+			# grew; a count that keeps growing back is what the overall cap is for.
+			if(remaining is not None and previous is not None and remaining < previous):
+				progressed_at = now
+			left = remaining if remaining is not None else previous
+			left = (str(left) if left is not None else "an unknown number of")+" records left"
+			if(max_wait > 0 and now - started >= max_wait):
+				stop_reason = "the overall limit of "+minutes(max_wait)+" was reached with "+left
+				break
+			if(stall_limit > 0 and now - progressed_at >= stall_limit):
+				stop_reason = "the count hasn't gone down for "+minutes(stall_limit)+", with "+left
+				break
+			if(remaining is not None):
+				if(previous is not None):
+					scanned += max(0, previous - remaining)
+				previous = remaining
+				shown = max(shown, 100 * scanned / (scanned + remaining))
+				if(self.args["adapt_general"]["verbose"]):bar.update(shown)
 			time.sleep(1)
-		if(self.args["adapt_general"]["verbose"]):bar.finish()
-		self.printer.aprint("Pscan done")
+		if(stop_reason is None):
+			if(self.args["adapt_general"]["verbose"]):bar.finish()
+			self.printer.aprint("Pscan done")
+			return True
+		# Leave the bar where it got to, and warn even when verbose is off: the
+		# results will be missing whatever the passive scan didn't get to.
+		# (Only here: aprint would repeat it, labelled INFO, in verbose mode.)
+		if(self.args["adapt_general"]["verbose"]):bar.stop()
+		try:
+			print("ADAPT: WARNING: stopped waiting for the passive scan: "+stop_reason+". Carrying on; passive scan results may be incomplete.", file=sys.stderr)
+		except (OSError, ValueError):
+			pass   # a closed stderr (e.g. "2>&1 | head") must not stop the scan
+		return False
 
 	def ascan(self):
 		self.printer.aprint("Ascan start")

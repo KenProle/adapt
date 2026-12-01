@@ -97,6 +97,8 @@
         ],
         "path": "/opt/zap/zap.sh",
         "port": "34485",
+        "pscan_max_minutes": 60,
+        "pscan_stall_minutes": 10,
         "pscan_turned_on": true,
         "spider_turned_on": true
     }

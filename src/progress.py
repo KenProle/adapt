@@ -75,3 +75,8 @@ class ProgressBar:
 		self._draw(self.maxval)
 		if self.tty:
 			self._write("\n")
+
+	def stop(self):
+		# End the bar where it got to, for work that stopped before finishing
+		if self.tty:
+			self._write("\n")
