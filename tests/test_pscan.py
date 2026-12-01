@@ -50,22 +50,22 @@ class FakeBar:
 
 @unittest.skipIf(zap_interface is None, "zap_interface not importable")
 class PscanProgressTest(unittest.TestCase):
-	def run_pscan(self, counts, zap_general=None, step=1):
+	def run_pscan(self, counts, zap_general=None, step=1, stderr=None):
 		"""Run pscan over `counts` (a list, or an iterator of values or exceptions).
 		A fake clock moves on `step` seconds per sleep. Returns the bar values;
 		pscan's return value, the bar and stderr are kept on self."""
 		self.messages = []
 		self.reads = 0
+		self.read_timeouts = set()
 		counts = iter(counts)
-		outer = self
-		class Pscan:
-			@property
-			def records_to_scan(self):
-				outer.reads += 1
-				value = next(counts)
-				if isinstance(value, BaseException):
-					raise value
-				return value if isinstance(value, str) else str(value)
+		def read_records_to_scan(timeout):
+			# stands in for the API read; int() fails on a non-number as the real one does
+			self.reads += 1
+			self.read_timeouts.add(timeout)
+			value = next(counts)
+			if isinstance(value, BaseException):
+				raise value
+			return int(value)
 		bars = []
 		def make_bar(**kwargs):
 			bars.append(FakeBar(**kwargs))
@@ -81,17 +81,19 @@ class PscanProgressTest(unittest.TestCase):
 		zap.already_opened = zap.already_connected = True
 		zap.close_on_finish = False   # so __del__ -> close() has nothing to stop
 		zap.p = None
-		zap.zap = types.SimpleNamespace(pscan=Pscan())
+		zap._read_records_to_scan = read_records_to_scan
 		saved = (zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic)
 		zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic = make_bar, sleep, lambda: clock[0]
-		stderr = io.StringIO()
+		stderr = stderr if stderr is not None else io.StringIO()
 		try:
 			with contextlib.redirect_stderr(stderr):
 				self.result = zap.pscan()
 		finally:
 			zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic = saved
-		self.stderr = stderr.getvalue()
+		self.stderr = stderr.getvalue() if not stderr.closed else ""
 		self.bar = bars[0]
+		# every read is bounded, never left to zapv2's untimed call (#104 review)
+		self.assertEqual(self.read_timeouts, {zap_interface.AdaptZap.PSCAN_READ_TIMEOUT})
 		return bars[0].values
 
 	def warnings(self):
@@ -103,11 +105,10 @@ class PscanProgressTest(unittest.TestCase):
 		self.assertEqual(len(self.warnings()), 1)
 		for phrase in phrases:
 			self.assertIn(phrase, self.warnings()[0])
-		# the bar is left where it got to, not drawn full, and "Pscan done" isn't logged
+		# the bar is left where it got to, not drawn full, and "Pscan done" isn't
+		# logged; the stderr warning is the only report, not repeated by aprint
 		self.assertEqual(self.bar.ended, "stop")
-		logged = [m[0] for m in self.messages]
-		self.assertNotIn("Pscan done", logged)
-		self.assertTrue(any(len(m) > 1 and m[1] == 1 and m[0].startswith("Pscan stopped early") for m in self.messages))
+		self.assertEqual([m[0] for m in self.messages], ["Pscan start", "This could take a while. Please be patient."])
 
 	def assert_finished(self):
 		self.assertIs(self.result, True)
@@ -134,7 +135,7 @@ class PscanProgressTest(unittest.TestCase):
 		# stuck at 5 for 1s per pass; a 1 minute stall limit stops it after 60 passes
 		values = self.run_pscan(itertools.repeat(5), {"pscan_stall_minutes": 1, "pscan_max_minutes": 0})
 		self.assertEqual(self.reads, 61)
-		self.assert_stopped_early("hasn't gone down for 1 minutes", "5 records left")
+		self.assert_stopped_early("hasn't gone down for 1 minute,", "5 records left")
 		self.assertNotIn(100, values)
 
 	def test_default_stall_limit_is_ten_minutes(self):
@@ -208,6 +209,69 @@ class PscanProgressTest(unittest.TestCase):
 	def test_keyboard_interrupt_is_not_swallowed(self):
 		with self.assertRaises(KeyboardInterrupt):
 			self.run_pscan([10, KeyboardInterrupt()])
+
+	def test_reads_that_time_out_count_as_failed(self):
+		# a ZAP that holds the connection open without answering (#104 review)
+		self.run_pscan([10, TimeoutError(), TimeoutError(), TimeoutError()])
+		self.assert_stopped_early("could not be read 3 times in a row", "TimeoutError")
+
+	def test_closed_stderr_does_not_stop_the_scan(self):
+		class Closed(io.StringIO):
+			def write(self, text):
+				raise BrokenPipeError()
+		self.run_pscan(itertools.repeat(5), {"pscan_stall_minutes": 1, "pscan_max_minutes": 0}, stderr=Closed())
+		self.assertIs(self.result, False)
+		self.assertEqual(self.bar.ended, "stop")
+
+	def test_minutes_wording(self):
+		self.assertEqual(zap_interface.minutes(60), "1 minute")
+		self.assertEqual(zap_interface.minutes(600), "10 minutes")
+
+
+class FakeResponse(io.BytesIO):
+	def __enter__(self):
+		return self
+	def __exit__(self, *a):
+		self.close()
+
+
+@unittest.skipIf(zap_interface is None, "zap_interface not importable")
+class ReadRecordsToScanTest(unittest.TestCase):
+	def read(self, body):
+		calls = []
+		class Opener:
+			def open(self, req, timeout=None):
+				calls.append((req, timeout))
+				return FakeResponse(body)
+		handlers = []
+		def build_opener(*h):
+			handlers.extend(h)
+			return Opener()
+		zap = zap_interface.AdaptZap.__new__(zap_interface.AdaptZap)
+		zap.host, zap.port, zap.api_key = "http://127.0.0.1", "8090", "k3y"
+		zap.close_on_finish = False   # so __del__ -> close() has nothing to stop
+		zap.p = None
+		saved = zap_interface.urllib.request.build_opener
+		zap_interface.urllib.request.build_opener = build_opener
+		try:
+			return zap._read_records_to_scan(30), calls, handlers
+		finally:
+			zap_interface.urllib.request.build_opener = saved
+
+	def test_reads_the_count_with_a_timeout_and_no_proxy(self):
+		count, calls, handlers = self.read(b'{"recordsToScan":"12"}')
+		self.assertEqual(count, 12)
+		req, timeout = calls[0]
+		self.assertEqual(timeout, 30)
+		self.assertEqual(req.full_url, "http://127.0.0.1:8090/JSON/pscan/view/recordsToScan/")
+		self.assertEqual(req.get_header("X-zap-api-key"), "k3y")
+		self.assertEqual(len(handlers), 1)
+		self.assertEqual(handlers[0].proxies, {})
+
+	def test_unexpected_answers_raise(self):
+		for body in (b'{"recordsToScan":"many"}', b'{"other":"1"}', b"not json", b'{"recordsToScan":"' + b"1" * 2000 + b'"}'):
+			with self.subTest(body=body[:30]), self.assertRaises(Exception):
+				self.read(body)
 
 
 if __name__ == "__main__":
