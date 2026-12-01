@@ -209,16 +209,17 @@ def get_config_defaults(contents):
 	p = ""
 
 	while(True):
-		sock = socket.socket()
-		sock.bind(('127.0.0.1', 0))
+		# A free port on loopback, where ZAP listens. Binding can fail (for
+		# example where IPv4 loopback is unavailable), so it is inside the try.
 		try:
-			p = str(sock.getsockname()[1])
-			sock.close()
-			if(p != "80"):
-				break
-		except:
+			with closing(socket.socket()) as sock:
+				sock.bind(('127.0.0.1', 0))
+				p = str(sock.getsockname()[1])
+		except OSError:
 			print("Could not find available port for zap.")
 			sys.exit(1)
+		if(p != "80"):
+			break
 	contents["zap_general"]["port"] = p
 
 	return contents

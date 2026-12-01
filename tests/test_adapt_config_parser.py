@@ -31,23 +31,38 @@ import adapt_config_parser
 
 
 class AdaptConfigParserTest(unittest.TestCase):
-	def test_ephemeral_zap_port_probe_binds_to_loopback(self):
+	def get_defaults(self):
+		"""Run get_config_defaults on the committed configuration, from a temp
+		directory holding a copy of adapt.config (it reads ./adapt.config)."""
 		config_dir = os.path.dirname(here)
 		with open(os.path.join(config_dir, "var", "configuration.json")) as config_file:
 			contents = json.load(config_file)
-
 		with tempfile.TemporaryDirectory() as temp_dir:
 			shutil.copy(os.path.join(config_dir, "adapt.config"), temp_dir)
 			old_cwd = os.getcwd()
 			os.chdir(temp_dir)
 			try:
-				with mock.patch.object(adapt_config_parser.socket, "socket") as make_socket:
-					sock = make_socket.return_value
-					sock.getsockname.return_value = ("127.0.0.1", 12345)
-					adapt_config_parser.get_config_defaults(contents)
-				sock.bind.assert_called_once_with(("127.0.0.1", 0))
+				return adapt_config_parser.get_config_defaults(contents)
 			finally:
 				os.chdir(old_cwd)
+
+	def test_ephemeral_zap_port_probe_binds_to_loopback(self):
+		with mock.patch.object(adapt_config_parser.socket, "socket") as make_socket:
+			sock = make_socket.return_value
+			sock.getsockname.return_value = ("127.0.0.1", 12345)
+			contents = self.get_defaults()
+		sock.bind.assert_called_once_with(("127.0.0.1", 0))
+		sock.close.assert_called_once_with()
+		self.assertEqual(contents["zap_general"]["port"], "12345")
+
+	def test_port_probe_failure_is_reported(self):
+		# A bind error (e.g. no IPv4 loopback) gives the usual message, not a traceback
+		with mock.patch.object(adapt_config_parser.socket, "socket") as make_socket, \
+				mock.patch("builtins.print") as printed:
+			make_socket.return_value.bind.side_effect = OSError("Cannot assign requested address")
+			with self.assertRaises(SystemExit):
+				self.get_defaults()
+		printed.assert_any_call("Could not find available port for zap.")
 
 
 if __name__ == "__main__":
