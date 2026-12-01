@@ -412,42 +412,60 @@ class AdaptZap():
 		previous = None
 		shown = 0   # new records can lower the share done; don't move the bar back
 		# Don't wait forever on a wedged ZAP, or on records that arrive as fast as
-		# they are scanned: stop when the lowest count hasn't dropped for a while,
-		# or after an overall cap. 0 turns either limit off.
+		# they are scanned: stop when the count hasn't gone down for a while, after
+		# an overall cap, or when it can't be read several times in a row. 0 turns
+		# either time limit off.
 		zap_opts = self.args["zap_general"] if "zap_general" in self.args else {}
 		stall_limit = 60 * zap_opts.get("pscan_stall_minutes", 10)
 		max_wait = 60 * zap_opts.get("pscan_max_minutes", 60)
-		started = lowered_at = time.monotonic()
-		lowest = None
+		max_failed_reads = 3
+		started = progressed_at = time.monotonic()
+		failed_reads = 0
 		stop_reason = None
 		while(True):
 			try:
 				remaining = int(self.zap.pscan.records_to_scan)
+				failed_reads = 0
 			except Exception as e:
-				# Only the type name: the text could carry data from the target
-				stop_reason = "the number of records left could not be read ("+type(e).__name__+")"
-				break
-			if(remaining <= 0):
+				# A busy ZAP can fail one read: retry, within the limits below.
+				# Only the type name: the text could carry data from the target.
+				remaining = None
+				failed_reads += 1
+				if(failed_reads >= max_failed_reads):
+					stop_reason = "the number of records left could not be read "+str(failed_reads)+" times in a row ("+type(e).__name__+")"
+					break
+			if(remaining is not None and remaining <= 0):
 				break
 			now = time.monotonic()
-			if(lowest is None or remaining < lowest):
-				lowest, lowered_at = remaining, now
+			# Any drop since the last read is progress, even after the backlog
+			# grew; a count that keeps growing back is what the overall cap is for.
+			if(remaining is not None and previous is not None and remaining < previous):
+				progressed_at = now
+			left = remaining if remaining is not None else previous
+			left = (str(left) if left is not None else "an unknown number of")+" records left"
 			if(max_wait > 0 and now - started >= max_wait):
-				stop_reason = "the overall limit of "+str(max_wait // 60)+" minutes was reached with "+str(remaining)+" records left"
+				stop_reason = "the overall limit of "+str(max_wait // 60)+" minutes was reached with "+left
 				break
-			if(stall_limit > 0 and now - lowered_at >= stall_limit):
-				stop_reason = "no progress for "+str(stall_limit // 60)+" minutes, with "+str(remaining)+" records left"
+			if(stall_limit > 0 and now - progressed_at >= stall_limit):
+				stop_reason = "the count hasn't gone down for "+str(stall_limit // 60)+" minutes, with "+left
 				break
-			if(previous is not None):
-				scanned += max(0, previous - remaining)
-			previous = remaining
-			shown = max(shown, 100 * scanned / (scanned + remaining))
-			if(self.args["adapt_general"]["verbose"]):bar.update(shown)
+			if(remaining is not None):
+				if(previous is not None):
+					scanned += max(0, previous - remaining)
+				previous = remaining
+				shown = max(shown, 100 * scanned / (scanned + remaining))
+				if(self.args["adapt_general"]["verbose"]):bar.update(shown)
 			time.sleep(1)
-		if(self.args["adapt_general"]["verbose"]):bar.finish()
-		if(stop_reason is not None):
-			self.printer.aprint("Pscan stopped waiting: "+stop_reason+". Carrying on; passive scan results may be incomplete.", 1)
-		self.printer.aprint("Pscan done")
+		if(stop_reason is None):
+			if(self.args["adapt_general"]["verbose"]):bar.finish()
+			self.printer.aprint("Pscan done")
+			return True
+		# Leave the bar where it got to, and warn even when verbose is off: the
+		# results will be missing whatever the passive scan didn't get to.
+		if(self.args["adapt_general"]["verbose"]):bar.stop()
+		print("ADAPT: WARNING: stopped waiting for the passive scan: "+stop_reason+". Carrying on; passive scan results may be incomplete.", file=sys.stderr)
+		self.printer.aprint("Pscan stopped early: "+stop_reason, 1)
+		return False
 
 	def ascan(self):
 		self.printer.aprint("Ascan start")

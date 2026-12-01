@@ -104,6 +104,8 @@ ZAP:
 
 	pscan_max_minutes : Stop waiting for the passive scan after this many minutes in total.
 		A whole number; 0 means no limit. Default 60. ADAPT logs a warning and carries on.
+		(ADAPT also stops waiting if ZAP can't report the number of records left 3 times in a row.
+		These warnings are printed even without --verbose.)
 
 	spider_scan : Turns spidering on/off (recommended: on)
 

@@ -16,6 +16,8 @@
 
 # Run from the repo root: python3 -m unittest discover tests
 
+import contextlib
+import io
 import itertools
 import os
 import sys
@@ -35,19 +37,23 @@ except BaseException:   # needs ADAPT's venv (zapv2)
 class FakeBar:
 	def __init__(self, maxval=100, **kwargs):
 		self.values = []
+		self.ended = None
 	def start(self):
 		pass
 	def update(self, value):
 		self.values.append(round(value))
 	def finish(self):
-		pass
+		self.ended = "finish"
+	def stop(self):
+		self.ended = "stop"
 
 
 @unittest.skipIf(zap_interface is None, "zap_interface not importable")
 class PscanProgressTest(unittest.TestCase):
 	def run_pscan(self, counts, zap_general=None, step=1):
 		"""Run pscan over `counts` (a list, or an iterator of values or exceptions).
-		A fake clock moves on `step` seconds per sleep. Returns the bar values."""
+		A fake clock moves on `step` seconds per sleep. Returns the bar values;
+		pscan's return value, the bar and stderr are kept on self."""
 		self.messages = []
 		self.reads = 0
 		counts = iter(counts)
@@ -78,14 +84,35 @@ class PscanProgressTest(unittest.TestCase):
 		zap.zap = types.SimpleNamespace(pscan=Pscan())
 		saved = (zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic)
 		zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic = make_bar, sleep, lambda: clock[0]
+		stderr = io.StringIO()
 		try:
-			zap.pscan()
+			with contextlib.redirect_stderr(stderr):
+				self.result = zap.pscan()
 		finally:
 			zap_interface.ProgressBar, zap_interface.time.sleep, zap_interface.time.monotonic = saved
+		self.stderr = stderr.getvalue()
+		self.bar = bars[0]
 		return bars[0].values
 
 	def warnings(self):
-		return [m[0] for m in self.messages if len(m) > 1 and m[1] == 1]
+		"""The warnings pscan printed to stderr (shown even when verbose is off)."""
+		return [l for l in self.stderr.splitlines() if l.startswith("ADAPT: WARNING:")]
+
+	def assert_stopped_early(self, *phrases):
+		self.assertIs(self.result, False)
+		self.assertEqual(len(self.warnings()), 1)
+		for phrase in phrases:
+			self.assertIn(phrase, self.warnings()[0])
+		# the bar is left where it got to, not drawn full, and "Pscan done" isn't logged
+		self.assertEqual(self.bar.ended, "stop")
+		logged = [m[0] for m in self.messages]
+		self.assertNotIn("Pscan done", logged)
+		self.assertTrue(any(len(m) > 1 and m[1] == 1 and m[0].startswith("Pscan stopped early") for m in self.messages))
+
+	def assert_finished(self):
+		self.assertIs(self.result, True)
+		self.assertEqual(self.warnings(), [])
+		self.assertEqual(self.bar.ended, "finish")
 
 	def test_progress_rises(self):
 		self.assertEqual(self.run_pscan([10, 10, 6, 2, 0]), [0, 0, 40, 80])
@@ -100,57 +127,83 @@ class PscanProgressTest(unittest.TestCase):
 
 	def test_normal_completion_logs_no_warning(self):
 		self.run_pscan([10, 5, 0])
-		self.assertEqual(self.warnings(), [])
+		self.assert_finished()
+		self.assertIn("Pscan done", [m[0] for m in self.messages])
 
 	def test_stalled_count_trips_stall_limit(self):
 		# stuck at 5 for 1s per pass; a 1 minute stall limit stops it after 60 passes
-		self.run_pscan(itertools.repeat(5), {"pscan_stall_minutes": 1, "pscan_max_minutes": 0})
+		values = self.run_pscan(itertools.repeat(5), {"pscan_stall_minutes": 1, "pscan_max_minutes": 0})
 		self.assertEqual(self.reads, 61)
-		self.assertEqual(len(self.warnings()), 1)
-		self.assertIn("no progress", self.warnings()[0])
-		self.assertIn("5 records left", self.warnings()[0])
+		self.assert_stopped_early("hasn't gone down for 1 minutes", "5 records left")
+		self.assertNotIn(100, values)
 
 	def test_default_stall_limit_is_ten_minutes(self):
 		self.run_pscan(itertools.repeat(5))
 		self.assertEqual(self.reads, 601)
+		self.assert_stopped_early("hasn't gone down")
 
-	def test_rising_count_does_not_reset_the_stall_clock(self):
-		# the lowest count (5) is never beaten, so the stall limit still trips
+	def test_rising_count_trips_stall_limit(self):
+		# a count that only ever goes up is not progress
 		self.run_pscan(itertools.chain([5], itertools.count(6)), {"pscan_stall_minutes": 1, "pscan_max_minutes": 0})
 		self.assertEqual(self.reads, 61)
+		self.assert_stopped_early("hasn't gone down")
+
+	def test_draining_after_a_burst_is_progress(self):
+		# 5, then a burst to 2000, then down by 1 a second for 33 minutes: the count
+		# never gets back below 5 until the end, but it goes down on every pass (#104 review)
+		counts = itertools.chain([5, 2000], range(1999, 0, -1), [0])
+		self.run_pscan(counts, {"pscan_stall_minutes": 10, "pscan_max_minutes": 0})
+		self.assertEqual(self.reads, 2002)
+		self.assert_finished()
 
 	def test_stall_limit_zero_means_off(self):
 		counts = itertools.chain(itertools.repeat(5, 5000), [0])
 		self.run_pscan(counts, {"pscan_stall_minutes": 0, "pscan_max_minutes": 0})
 		self.assertEqual(self.reads, 5001)
-		self.assertEqual(self.warnings(), [])
+		self.assert_finished()
 
 	def test_dropping_count_trips_overall_cap(self):
 		# always going down, never reaching 0, so only the 2 minute cap can stop it
 		self.run_pscan(iter(range(100000, 0, -1)), {"pscan_stall_minutes": 10, "pscan_max_minutes": 2})
 		self.assertEqual(self.reads, 121)
-		self.assertEqual(len(self.warnings()), 1)
-		self.assertIn("overall limit", self.warnings()[0])
+		self.assert_stopped_early("overall limit of 2 minutes", "99880 records left")
 
 	def test_max_minutes_zero_disables_the_cap(self):
 		# 100 minutes of steady progress finishes without tripping anything
 		self.run_pscan(itertools.chain(range(6000, 0, -1), [0]), {"pscan_stall_minutes": 10, "pscan_max_minutes": 0})
 		self.assertEqual(self.reads, 6001)
-		self.assertEqual(self.warnings(), [])
+		self.assert_finished()
 
-	def test_failed_read_stops_the_loop(self):
-		self.run_pscan([10, 8, ConnectionError("secret target detail")])
-		self.assertEqual(self.reads, 3)
-		self.assertEqual(len(self.warnings()), 1)
-		self.assertIn("could not be read", self.warnings()[0])
-		self.assertIn("ConnectionError", self.warnings()[0])
-		self.assertNotIn("secret", self.warnings()[0])
+	def test_one_failed_read_is_retried(self):
+		self.run_pscan([10, ConnectionError("x"), 8, TimeoutError("x"), ValueError("x"), 4, 0])
+		self.assertEqual(self.reads, 7)
+		self.assert_finished()
 
-	def test_non_numeric_read_stops_the_loop(self):
-		self.run_pscan([10, "None"])
+	def test_three_failed_reads_in_a_row_stop_the_loop(self):
+		err = ConnectionError("secret target detail")
+		self.run_pscan([10, 8, err, err, err])
+		self.assertEqual(self.reads, 5)
+		self.assert_stopped_early("could not be read 3 times in a row", "ConnectionError")
+		self.assertNotIn("secret", self.stderr)
+		self.assertNotIn("secret", str(self.messages))
+
+	def test_non_numeric_reads_stop_the_loop(self):
+		self.run_pscan([10, "None", "None", "None"])
+		self.assertEqual(self.reads, 4)
+		self.assert_stopped_early("could not be read", "ValueError")
+
+	def test_failed_reads_still_count_towards_the_stall_limit(self):
+		# reads keep failing, but never 3 in a row: the stall limit still trips
+		counts = itertools.cycle([5, ConnectionError("x"), ConnectionError("x")])
+		self.run_pscan(counts, {"pscan_stall_minutes": 1, "pscan_max_minutes": 0})
+		self.assertEqual(self.reads, 61)
+		self.assert_stopped_early("hasn't gone down", "5 records left")
+
+	def test_limit_with_no_count_read_yet_says_unknown(self):
+		# a slow clock (60s a pass) trips the 1 minute cap on the second failed read
+		self.run_pscan([ConnectionError("x"), ConnectionError("x")], {"pscan_stall_minutes": 0, "pscan_max_minutes": 1}, step=60)
 		self.assertEqual(self.reads, 2)
-		self.assertEqual(len(self.warnings()), 1)
-		self.assertIn("could not be read", self.warnings()[0])
+		self.assert_stopped_early("overall limit", "an unknown number of records left")
 
 	def test_keyboard_interrupt_is_not_swallowed(self):
 		with self.assertRaises(KeyboardInterrupt):

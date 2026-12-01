@@ -85,6 +85,18 @@ class ProgressBarTest(unittest.TestCase):
 		self.assertTrue(out.endswith("100%\x1b[K\n"))
 		self.assertEqual(out.count("\n"), 1)
 
+	def test_stop_leaves_the_bar_where_it_got_to(self):
+		bar = ProgressBar(maxval=100, stream=io.StringIO(), width=28)
+		bar.update(40)
+		bar.stop()
+		self.assertEqual(self.lines(bar), ["[========            ]  40%"])
+		tty = ProgressBar(maxval=4, stream=FakeTTY(), width=28)
+		tty.update(1)
+		tty.stop()
+		out = tty.stream.getvalue()
+		self.assertTrue(out.endswith(" 25%\x1b[K\n"))
+		self.assertNotIn("100%", out)
+
 	def test_default_width_fits_terminal(self):
 		bar = ProgressBar(maxval=100, stream=io.StringIO())
 		bar.update(100)

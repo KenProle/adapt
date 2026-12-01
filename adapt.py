@@ -115,9 +115,10 @@ class PenTester():
 		# Try to pscan
 		try:
 			printer.aprint("Zap pscan starting... ")
-			if(self.args["zap_general"]["pscan_turned_on"]):
-				zapper.pscan()
-			printer.aprint("DONE")
+			if(self.args["zap_general"]["pscan_turned_on"] and zapper.pscan() is False):
+				printer.aprint("STOPPED EARLY", 1)
+			else:
+				printer.aprint("DONE")
 		except Exception as e:
 			printer.aprint("FAILED: "+str(e))
 
