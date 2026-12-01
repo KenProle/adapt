@@ -125,13 +125,51 @@ class TestSignatures(unittest.TestCase):
 				error.find_error_signatures(body)
 				times.append(time.perf_counter() - start)
 			return min(times)
-		for unit in ["A", "foo at bar ", " ", "at ", "java.", "System.", "Warning: ", ".js:1:", "Server Error in '"]:
+		for unit in ["A", "foo at bar ", " ", "at ", "java.", "System.", "Warning: ", ".js:1:", "Server Error in '",
+				"Warning: a.php on line 1 ", "x.php on line 1 ", "a" * 300 + ".php on line 1"]:
 			small = unit * (25000 // len(unit))
 			if(unit == " "):
 				small = "Stack trace:" + small
 			large = small * 4
 			t_small, t_large = best_time(small), best_time(large)
 			self.assertLess(t_large, 8 * t_small + 0.05, "{!r}: {:.3f}s for 25 KB, {:.3f}s for 100 KB".format(unit, t_small, t_large))
+
+	def test_php_keys_linear_on_many_warnings(self):
+		# Security re-review 3: keying ~6,000 distinct PHP warnings with long
+		# word runs took seconds per response. Same growth check as above.
+		import time
+		def body(n):
+			return "".join("Warning: {}{}.php on line 1\n".format("w" * 140, i) for i in range(n))
+		def best_time(text):
+			times = []
+			for _ in range(2):
+				start = time.perf_counter()
+				for s in error.find_error_signatures(text):
+					error.signature_key(s)
+				times.append(time.perf_counter() - start)
+			return min(times)
+		t_small, t_large = best_time(body(500)), best_time(body(2000))
+		self.assertLess(t_large, 8 * t_small + 0.05, "{:.3f}s for 500 warnings, {:.3f}s for 2000".format(t_small, t_large))
+
+	def test_long_php_message_is_found(self):
+		# Code re-review 3, F3: a message quoting the 2048-character attack
+		text = "<b>Warning</b>: bad id '{}' in <b>/var/www/x.php</b> on line <b>3</b>".format("A" * 2048)
+		self.assertEqual(error.find_error_signatures(text), [text[3:-4]])
+
+	def test_level_word_pairs_with_the_next_file_and_line_only(self):
+		text = "Warning: a in /x/a.php on line 1 then b in /x/b.php on line 2"
+		self.assertEqual(error.find_error_signatures(text), ["Warning: a in /x/a.php on line 1"])
+
+	def test_php_error_too_far_from_its_level_is_not_paired(self):
+		text = "Warning: " + "x " * error.PHP_WINDOW + " in /x/a.php on line 1"
+		self.assertEqual(error.find_error_signatures(text), [])
+
+	def test_database_error_inside_a_php_warning_is_found_on_its_own(self):
+		# Code re-review 3, F1
+		text = "<b>Warning</b>: PDO::query(): SQLSTATE[42000]: You have an error in your SQL syntax in <b>/var/www/x.php</b> on line <b>7</b>"
+		found = error.find_error_signatures(text)
+		self.assertIn("SQLSTATE[", found)
+		self.assertIn("You have an error in your SQL syntax", found)
 
 	def test_ordinary_error_pages_do_not_match(self):
 		for text in [PLAIN_404, "", None, "Warning: your session will expire", "javascript error handler", "see line 4 of the form"]:
@@ -196,8 +234,37 @@ class TestAttack(ErrorTestBase):
 			key("Warning</b>: mysqli_query(): bad in <b>/a/x.php</b> on line <b>12"))
 		self.assertNotEqual(key("Warning</b>: f(): x in <b>/a/x.php</b> on line <b>3"),
 			key("Warning</b>: g(): x in <b>/a/x.php</b> on line <b>3"))
+		# "PHP Fatal error" (CLI and logs) and "Fatal error" are the same error
+		self.assertEqual(key("PHP Fatal error:  Uncaught Error in /a/x.php on line 9"),
+			key("Fatal error: Uncaught Error in /a/x.php on line 9"))
+		# the function is only taken from right after the level (F2): a name
+		# followed by "()" later in the message may be quoted input
+		self.assertEqual(key("Warning: bad id 'foo()' in /a/x.php on line 3"),
+			key("Warning: bad id 'bar' in /a/x.php on line 3"))
+		self.assertEqual(key("Warning: PDO::query(): x in /a/x.php on line 3"), "php:warning:PDO::query:/a/x.php on line 3")
 		# anything else is compared as it is
 		self.assertEqual(key("(FrameworkServlet.java:982)"), "(FrameworkServlet.java:982)")
+
+	def test_sql_error_inside_a_php_warning_already_on_the_page_is_new(self):
+		# Code re-review 3, F1: the page always shows a PDO warning; an attack
+		# makes the same warning carry an SQL syntax error
+		def page(extra):
+			return "<b>Warning</b>: PDO::query(): {}in <b>/var/www/x.php</b> on line <b>7</b>".format(extra)
+		def respond(line):
+			if params(line).get("a") == "":
+				return response(200, page("SQLSTATE[42000]: You have an error in your SQL syntax "))
+			return response(200, page(""))
+		reports = error.error_suite(ARGS, FakeZap(respond)).attack_url_via_get1_v2(message("/p?a=1", page("")))
+		self.assertEqual(len(reports), 1)
+		self.assertIn("SQL", reports[0]["misc"][0])
+
+	def test_quoted_function_name_is_not_a_new_error(self):
+		# Code re-review 3, F2: the reference value looks like a call
+		def page(value):
+			return "<b>Warning</b>: bad id '{}' in <b>/var/www/x.php</b> on line <b>3</b>".format(value)
+		zap = FakeZap(lambda line: response(200, page(params(line).get("a", ""))))
+		reports = error.error_suite(ARGS, zap).attack_url_via_get1_v2(message("/p?a=foo()", page("foo()")))
+		self.assertEqual(reports, [])
 
 	def test_trace_containing_the_parameter_value_is_not_new(self):
 		# The parameter's value (982) happens to be in the trace on every page
@@ -266,14 +333,43 @@ class TestFailures(ErrorTestBase):
 		self.assertNotIn("SECRET", text)
 		self.assertIn("GET /p (parameter", text)
 
-	def test_stops_after_failures_in_a_row(self):
+	def test_stops_after_failed_pages_in_a_row(self):
 		def respond(line):
 			raise Exception("ZAP is gone")
-		zap = FakeZap(respond, [message("/p{}?a=1&b=2".format(i)) for i in range(10)])
+		# 3 parameters x 10 attacks per page: each page is cut short at 20
+		zap = FakeZap(respond, [message("/p{}?a=1&b=2&c=3".format(i)) for i in range(10)])
 		reports = error.error_suite(ARGS, zap).run()
-		self.assertEqual(len(zap.sent), error.MAX_FAILURES_IN_A_ROW)
+		self.assertEqual(len(zap.sent), error.MAX_FAILED_PAGES_IN_A_ROW * error.MAX_FAILURES_IN_A_ROW)
 		self.assertEqual(len(reports), 1)
-		self.assertIn("stopped after", reports[0]["basic_description"])
+		self.assertIn("stopped after 3 pages", reports[0]["basic_description"])
+		self.assertIn("3 page(s) cut short", reports[0]["basic_description"])
+
+	def test_one_failing_endpoint_does_not_stop_the_run(self):
+		# #94 review, finding 2: an endpoint that always times out is cut
+		# short; the pages after it are still tested
+		def respond(line):
+			if line.split()[1].startswith("/slow"):
+				raise Exception("timeout")
+			return response(200, "ok")
+		zap = FakeZap(respond, [message("/slow?a=1&b=2&c=3")] + [message("/p{}?a=1".format(i)) for i in range(3)])
+		suite = error.error_suite(ARGS, zap)
+		reports = suite.run()
+		self.assertEqual(len(zap.sent), error.MAX_FAILURES_IN_A_ROW + 3 * 10)
+		self.assertFalse(suite.stopped)
+		self.assertIn("1 page(s) cut short", reports[-1]["basic_description"])
+		self.assertNotIn("stopped", reports[-1]["basic_description"])
+
+	def test_failed_pages_must_be_in_a_row(self):
+		def respond(line):
+			if line.split()[1].startswith("/down"):
+				raise Exception("down")
+			return response(200, "ok")
+		pages = []
+		for i in range(4):
+			pages += [message("/down{}?a=1".format(i)), message("/down{}b?a=1".format(i)), message("/up{}?a=1".format(i))]
+		suite = error.error_suite(ARGS, FakeZap(respond, pages))
+		suite.run()
+		self.assertFalse(suite.stopped)
 
 	def test_unreadable_messages_do_not_stop_it(self):
 		zap = FakeZap(lambda line: response(500, TOMCAT_500), [{"requestHeader": "nonsense"}] * 25 + [message("/p?a=1")])
@@ -321,7 +417,10 @@ class TestFailures(ErrorTestBase):
 			error.HTTPRequest.write = real_write
 		attacks = 2 + len(suite.build_sql_injections())
 		self.assertEqual(len(reports), 2 * attacks - 1)
-		self.assertEqual(suite.failures, 1)
+		# No request was sent, so it isn't a failed request (security re-review 3, low)
+		self.assertEqual(suite.failures, 0)
+		self.assertEqual(suite.unbuilt, 1)
+		self.assertEqual(suite.in_a_row, 0)
 
 	def test_no_error_entry_when_nothing_failed(self):
 		zap = FakeZap(lambda line: response(200, "ok"), [message("/p?a=1")])

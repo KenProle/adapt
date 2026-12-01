@@ -31,6 +31,7 @@ Below are the general points in this penetration testing:
 The goal of this penetration testing is create an exception on the backend services so we can try to do stack analysis to
 determine specific details about the application.
 '''
+import bisect
 import re
 import sys
 from httpparser.httprequest import HTTPRequest
@@ -57,8 +58,7 @@ ERROR_SIGNATURES = [
 	r"\bSystem\.[\w.]{1,150}?Exception\b",
 	r"Server Error in '[^'\r\n]{0,256}' Application",
 	r"\.(?:cs|vb):line \d{1,7}",
-	# PHP
-	r"(?:Fatal error|Parse error|Warning|Notice|Deprecated)(?:</b>)?:.{0,200}?\.php(?:</b>)? on line (?:<b>)?\d{1,7}",
+	# PHP (errors with a level, file and line are found by find_php_errors)
 	r"Stack trace:\s{0,20}(?:<br\s{0,5}/?>\s{0,20})?#0 ",
 	# Ruby (3.4+ quotes the method with ' instead of `), Node.js
 	r"\.rb:\d{1,7}:in [`']",
@@ -81,14 +81,45 @@ _ERROR_RE = re.compile("|".join("(?:{})".format(p) for p in ERROR_SIGNATURES), r
 # Only the start of a very large body is searched
 MAX_SEARCH = 1000000
 
-# err_002 stops after this many failed requests in a row
+# After this many failed requests in a row on one page, the rest of that page
+# is skipped: one endpoint that always times out mustn't stall the scan...
 MAX_FAILURES_IN_A_ROW = 20
+# ...and after this many pages in a row on which every request failed, ZAP or
+# the target has probably gone, so err_002 stops
+MAX_FAILED_PAGES_IN_A_ROW = 3
+
+# A PHP error: its level, then its message, then the file and line, as in
+# "<b>Warning</b>: mysqli_query(): ... in <b>/var/www/x.php</b> on line <b>12</b>".
+# The message can quote the input (the 2048-character attack, say), so it is
+# found in two linear passes rather than one pattern with a long gap: every
+# file-and-line, then the nearest level word before it, within PHP_WINDOW.
+_PHP_LEVEL_RE = re.compile(r"\b(?:PHP\s{1,5})?(Fatal error|Parse error|Warning|Notice|Deprecated)(?:</b>)?:", re.IGNORECASE)
+# Starts at the start of a token only, so each position is tried once
+_PHP_LOCATION_RE = re.compile(r"(?<![^\s<>'\"])[^\s<>'\"]{1,256}\.php(?:</b>)? on line (?:<b>)?\d{1,7}", re.IGNORECASE)
+PHP_WINDOW = 4096
+
+def find_php_errors(text):
+	"""Return (start, text) for each PHP error in text, in order."""
+	levels = [m.start() for m in _PHP_LEVEL_RE.finditer(text)]
+	found = []
+	floor = 0       # a level word pairs with the first file-and-line after it only
+	for loc in _PHP_LOCATION_RE.finditer(text):
+		i = bisect.bisect_left(levels, loc.start()) - 1
+		if(i >= 0 and levels[i] >= floor and loc.start() - levels[i] <= PHP_WINDOW):
+			found.append((levels[i], text[levels[i]:loc.end()]))
+		floor = loc.end()
+	return found
 
 def find_error_signatures(text):
-	"""Return the stack-trace and database-error texts in text, in order, without repeats."""
+	"""Return the stack-trace and database-error texts in text, in order, without repeats.
+
+	A database error quoted inside a PHP warning is found on its own as well,
+	so a PHP error that is already on the page can't hide it."""
+	text = (text or "")[:MAX_SEARCH]
+	matches = [(m.start(), m.group(0)) for m in _ERROR_RE.finditer(text)] + find_php_errors(text)
 	found = {}
-	for m in _ERROR_RE.finditer((text or "")[:MAX_SEARCH]):
-		found.setdefault(m.group(0), None)
+	for _, signature in sorted(matches, key=lambda m: m[0]):
+		found.setdefault(signature, None)
 	return list(found)
 
 def find_error_signature(text):
@@ -96,9 +127,10 @@ def find_error_signature(text):
 	found = find_error_signatures(text)
 	return found[0] if found else None
 
-_PHP_LEVEL_RE = re.compile(r"Fatal error|Parse error|Warning|Notice|Deprecated", re.IGNORECASE)
-_PHP_FUNCTION_RE = re.compile(r"[\w\\]{1,100}(?=\(\))")
-_PHP_LOCATION_RE = re.compile(r"[^\s<>'\"]{1,256}\.php(?:</b>)? on line (?:<b>)?\d{1,7}", re.IGNORECASE)
+# The function a PHP error names, right after its level: "Warning: PDO::query(): ...".
+# Taken only from there, since a name followed by "()" later in the message
+# may be quoted input.
+_PHP_KEY_RE = re.compile(r"(?:PHP\s{1,5})?(Fatal error|Parse error|Warning|Notice|Deprecated)(?:</b>)?:\s{0,20}(?:([\w\\:]{1,100})\(\))?", re.IGNORECASE)
 
 def signature_key(signature):
 	"""What a signature is compared by, between the unmodified page and an
@@ -109,14 +141,11 @@ def signature_key(signature):
 	function it names and its file and line instead. No other pattern can
 	match echoed input (they match fixed text, names and numbers), so those
 	are compared as they are."""
-	location = _PHP_LOCATION_RE.search(signature)
-	if(location):
-		level = _PHP_LEVEL_RE.match(signature)
-		function = _PHP_FUNCTION_RE.search(signature)
-		return "php:{}:{}:{}".format(
-			level.group(0).lower() if level else "",
-			function.group(0) if function else "",
-			location.group(0))
+	level = _PHP_KEY_RE.match(signature)
+	if(level):
+		location = _PHP_LOCATION_RE.search(signature, max(0, len(signature) - 300))
+		if(location):
+			return "php:{}:{}:{}".format(level.group(1).lower(), level.group(2) or "", location.group(0))
 	return signature
 
 def status_code(response_header):
@@ -135,31 +164,38 @@ class error_suite():
 		# doesn't throw away everything found so far
 		self.failures = 0
 		self.unreadable = 0     # spider messages that couldn't be parsed
+		self.unbuilt = 0        # attack requests that couldn't be written, so weren't sent
 		self.first_failure = None
-		# ...but after this many failed requests in a row, ZAP or the target
-		# has probably gone, and every remaining request would fail too,
-		# perhaps each after a timeout: stop rather than stall the scan
-		self.in_a_row = 0
+		# ...but a page that fails MAX_FAILURES_IN_A_ROW times in a row is
+		# cut short, and after MAX_FAILED_PAGES_IN_A_ROW pages on which every
+		# request failed, ZAP or the target has probably gone and every
+		# remaining request would fail too, perhaps each after a timeout:
+		# stop rather than stall the scan
+		self.in_a_row = 0           # failed requests in a row on this page
+		self.pages_cut_short = 0
+		self.failed_pages_in_a_row = 0
 		self.stopped = False
 
 	def __should_stop(self):
-		# Checked before the next request, so "stopped" means something
-		# was actually skipped
-		if(self.in_a_row >= MAX_FAILURES_IN_A_ROW):
+		# Checked before the next page, so "stopped" means something was
+		# actually skipped
+		if(self.failed_pages_in_a_row >= MAX_FAILED_PAGES_IN_A_ROW):
 			self.stopped = True
 		return self.stopped
 
-	def __failed(self, what, reason, request=True):
+	def __failed(self, what, reason, kind="request"):
 		# Only the method, the path without its query or ;params, and a
 		# reason: an exception's own text can quote the whole request,
 		# session cookies included, a URL can carry a session token, and
 		# this goes to stderr and into the report.
-		# A spider message that can't be parsed (request=False) sent no
-		# request, so it says nothing about ZAP or the target and doesn't
-		# count toward the stop
-		if(request):
+		# A spider message that can't be parsed ("unreadable") or an attack
+		# that can't be written ("unbuilt") sent no request, so it says
+		# nothing about ZAP or the target and doesn't count toward a stop
+		if(kind == "request"):
 			self.failures += 1
 			self.in_a_row += 1
+		elif(kind == "unbuilt"):
+			self.unbuilt += 1
 		else:
 			self.unreadable += 1
 		if(self.first_failure is None):
@@ -181,21 +217,29 @@ class error_suite():
 		ref_request = HTTPRequest.read( ref_zapmsg['requestHeader'] + ref_zapmsg['requestBody'] )
 		# Errors that are already on the unmodified page (a PHP notice, say)
 		# weren't caused by these attacks; report only the new ones
-		ref_signatures = find_error_signatures( str(ref_zapmsg.get('responseBody', "")) )
+		ref_keys = {signature_key(s) for s in find_error_signatures( str(ref_zapmsg.get('responseBody', "")) )}
 		get1_attacks = [ "A"*2048, "" ]
 		sqlInjectList = self.build_sql_injections()
 		get1_attacks += sqlInjectList
 		req_copy = ref_request.copy()
+		self.in_a_row = 0
+		sent = answered = 0
+		cut_short = False
 		for k,ref_val in req_copy.path_params.items():
-			ref_keys = {signature_key(s) for s in ref_signatures}
 			for atk in get1_attacks :
-				if( self.__should_stop() ):
-					return report_list
+				if( self.in_a_row >= MAX_FAILURES_IN_A_ROW ):
+					cut_short = True
+					break
 				where = self.__describe(req_copy, k)
 				# One failed attack mustn't lose the findings so far
 				try:
 					req_copy.path_params[k] = atk
 					req1 = req_copy.write()
+				except Exception as e:
+					self.__failed(where, type(e).__name__, kind="unbuilt")
+					continue
+				sent += 1
+				try:
 					resp = self.zapper.send_request( req1 )
 					# Only checks that it is an HTTP response: the status
 					# doesn't matter, since PHP and others often print
@@ -204,6 +248,7 @@ class error_suite():
 						self.__failed(where, "the response has no HTTP status line")
 						continue
 					self.in_a_row = 0
+					answered += 1
 					responseBody = str(resp.get('responseBody', ""))
 					new = [s for s in find_error_signatures( responseBody ) if signature_key(s) not in ref_keys]
 				except Exception as e:
@@ -214,6 +259,15 @@ class error_suite():
 					report_list.append( report )
 			# Attack one parameter at a time: put this one back before the next
 			req_copy.path_params[k] = ref_val
+			if( cut_short ):
+				break
+		if( cut_short ):
+			self.pages_cut_short += 1
+		# A page counts toward the stop only if requests were sent and none answered
+		if( sent and not answered ):
+			self.failed_pages_in_a_row += 1
+		elif( answered ):
+			self.failed_pages_in_a_row = 0
 		return report_list
 
 
@@ -240,21 +294,25 @@ class error_suite():
 				except Exception as e:
 					# HTTPRequest.read and the message's fields; the attacks
 					# catch their own failures
-					self.__failed("spider message {}".format(i), type(e).__name__, request=False)
+					self.__failed("spider message {}".format(i), type(e).__name__, kind="unreadable")
 					continue
 				if (reports):
 					report_list += reports
 			if(self.args["adapt_general"]["verbose"]):bar.finish()
 
-		if(self.failures or self.unreadable):
+		if(self.failures or self.unreadable or self.unbuilt):
 			# Recorded as an error entry, so skipped requests can't look
 			# like a clean result
 			from owasp_suite import create_report
 			parts = []
 			if(self.stopped):
-				parts.append("stopped after {} failed requests in a row, so the remaining requests weren't sent".format(MAX_FAILURES_IN_A_ROW))
+				parts.append("stopped after {} pages in a row on which every request failed, so the remaining pages weren't tested".format(MAX_FAILED_PAGES_IN_A_ROW))
+			if(self.pages_cut_short):
+				parts.append("{} page(s) cut short after {} failed requests in a row".format(self.pages_cut_short, MAX_FAILURES_IN_A_ROW))
 			if(self.failures):
 				parts.append("{} request(s) failed and were skipped".format(self.failures))
+			if(self.unbuilt):
+				parts.append("{} attack request(s) couldn't be written and weren't sent".format(self.unbuilt))
 			if(self.unreadable):
 				parts.append("{} spider message(s) couldn't be read and were skipped".format(self.unreadable))
 			msg = "err_002: {}; the first: {}".format("; ".join(parts), self.first_failure)
