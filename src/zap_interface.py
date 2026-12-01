@@ -411,9 +411,32 @@ class AdaptZap():
 		scanned = 0
 		previous = None
 		shown = 0   # new records can lower the share done; don't move the bar back
+		# Don't wait forever on a wedged ZAP, or on records that arrive as fast as
+		# they are scanned: stop when the lowest count hasn't dropped for a while,
+		# or after an overall cap. 0 turns either limit off.
+		zap_opts = self.args["zap_general"] if "zap_general" in self.args else {}
+		stall_limit = 60 * zap_opts.get("pscan_stall_minutes", 10)
+		max_wait = 60 * zap_opts.get("pscan_max_minutes", 60)
+		started = lowered_at = time.monotonic()
+		lowest = None
+		stop_reason = None
 		while(True):
-			remaining = int(self.zap.pscan.records_to_scan)
+			try:
+				remaining = int(self.zap.pscan.records_to_scan)
+			except Exception as e:
+				# Only the type name: the text could carry data from the target
+				stop_reason = "the number of records left could not be read ("+type(e).__name__+")"
+				break
 			if(remaining <= 0):
+				break
+			now = time.monotonic()
+			if(lowest is None or remaining < lowest):
+				lowest, lowered_at = remaining, now
+			if(max_wait > 0 and now - started >= max_wait):
+				stop_reason = "the overall limit of "+str(max_wait // 60)+" minutes was reached with "+str(remaining)+" records left"
+				break
+			if(stall_limit > 0 and now - lowered_at >= stall_limit):
+				stop_reason = "no progress for "+str(stall_limit // 60)+" minutes, with "+str(remaining)+" records left"
 				break
 			if(previous is not None):
 				scanned += max(0, previous - remaining)
@@ -422,6 +445,8 @@ class AdaptZap():
 			if(self.args["adapt_general"]["verbose"]):bar.update(shown)
 			time.sleep(1)
 		if(self.args["adapt_general"]["verbose"]):bar.finish()
+		if(stop_reason is not None):
+			self.printer.aprint("Pscan stopped waiting: "+stop_reason+". Carrying on; passive scan results may be incomplete.", 1)
 		self.printer.aprint("Pscan done")
 
 	def ascan(self):

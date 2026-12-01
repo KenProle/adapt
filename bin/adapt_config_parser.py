@@ -83,6 +83,14 @@ def number_list_verification(l, config_loc):
 	final = " ".join(final)
 	return final
 
+# A whole number of minutes, 0 or more. Strict on purpose: int() would also take
+# "+5", " 5", "1_0" and non-ASCII digits, and an absurdly long value is no use.
+def minutes_value(val, name):
+	val = val.strip()
+	if(not (val.isascii() and val.isdigit() and len(val) <= 6)):
+		config_error(name+" must be a whole number of minutes, 0 or more (0 turns it off)")
+	return int(val)
+
 def get_config_defaults(contents):
 	parser = configparser.ConfigParser()
 	x = open(os.getcwd()+"/adapt.config")
@@ -164,6 +172,9 @@ def get_config_defaults(contents):
 
 	# ZAP options
 	contents["zap_general"]["pscan_turned_on"] = onf(zap_op["passive_scan"])
+	# .get(): older adapt.config files don't have these
+	contents["zap_general"]["pscan_stall_minutes"] = minutes_value(zap_op.get("pscan_stall_minutes", "10"), "pscan_stall_minutes")
+	contents["zap_general"]["pscan_max_minutes"] = minutes_value(zap_op.get("pscan_max_minutes", "60"), "pscan_max_minutes")
 	contents["zap_general"]["ascan_turned_on"] = onf(zap_op["active_scan"])
 	contents["zap_general"]["spider_turned_on"] = onf(zap_op["spider_scan"])
 	if(zap_op["api_key"] == "none"):

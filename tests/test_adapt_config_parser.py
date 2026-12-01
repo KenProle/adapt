@@ -31,7 +31,7 @@ import adapt_config_parser
 
 
 class AdaptConfigParserTest(unittest.TestCase):
-	def get_defaults(self):
+	def get_defaults(self, edit=None):
 		"""Run get_config_defaults on the committed configuration, from a temp
 		directory holding a copy of adapt.config (it reads ./adapt.config)."""
 		config_dir = os.path.dirname(here)
@@ -39,6 +39,12 @@ class AdaptConfigParserTest(unittest.TestCase):
 			contents = json.load(config_file)
 		with tempfile.TemporaryDirectory() as temp_dir:
 			shutil.copy(os.path.join(config_dir, "adapt.config"), temp_dir)
+			if edit is not None:
+				path = os.path.join(temp_dir, "adapt.config")
+				with open(path) as f:
+					text = f.read()
+				with open(path, "w") as f:
+					f.write(edit(text))
 			old_cwd = os.getcwd()
 			os.chdir(temp_dir)
 			try:
@@ -63,6 +69,44 @@ class AdaptConfigParserTest(unittest.TestCase):
 			with self.assertRaises(SystemExit):
 				self.get_defaults()
 		printed.assert_any_call("Could not find available port for zap.")
+
+	def set_option(self, name, value):
+		def edit(text):
+			lines = [l for l in text.splitlines() if not l.startswith(name+" ")]
+			i = lines.index("[OWASP_ZAP_OPTIONS]")
+			lines.insert(i+1, name+" = "+value)
+			return "\n".join(lines)+"\n"
+		return edit
+
+	def test_pscan_minutes_defaults_from_committed_config(self):
+		zap_general = self.get_defaults()["zap_general"]
+		self.assertEqual(zap_general["pscan_stall_minutes"], 10)
+		self.assertEqual(zap_general["pscan_max_minutes"], 60)
+
+	def test_pscan_minutes_are_read(self):
+		contents = self.get_defaults(self.set_option("pscan_max_minutes", " 0 "))
+		self.assertEqual(contents["zap_general"]["pscan_max_minutes"], 0)
+		contents = self.get_defaults(self.set_option("pscan_stall_minutes", "25"))
+		self.assertEqual(contents["zap_general"]["pscan_stall_minutes"], 25)
+
+	def test_pscan_minutes_reject_bad_values(self):
+		for name in ("pscan_stall_minutes", "pscan_max_minutes"):
+			for bad in ("-1", "1.5", "abc", "", "+5", "1_0", "9999999"):
+				with self.subTest(name=name, value=bad), mock.patch("builtins.print") as printed:
+					with self.assertRaises(SystemExit):
+						self.get_defaults(self.set_option(name, bad))
+				self.assertIn(name, printed.call_args_list[0].args[0])
+
+	def test_minutes_value_rejects_non_ascii_digits(self):
+		# int() accepts these; the config reader's locale encoding can't carry them on every platform
+		with mock.patch("builtins.print"), self.assertRaises(SystemExit):
+			adapt_config_parser.minutes_value("٥", "pscan_max_minutes")
+
+	def test_pscan_minutes_missing_keys_use_defaults(self):
+		def drop(text):
+			return "\n".join(l for l in text.splitlines() if not l.startswith("pscan_"))+"\n"
+		zap_general = self.get_defaults(drop)["zap_general"]
+		self.assertEqual((zap_general["pscan_stall_minutes"], zap_general["pscan_max_minutes"]), (10, 60))
 
 
 if __name__ == "__main__":
