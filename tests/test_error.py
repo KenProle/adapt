@@ -120,13 +120,15 @@ class TestSignatures(unittest.TestCase):
 		import time
 		def best_time(body):
 			times = []
-			for _ in range(2):
+			for _ in range(5):
 				start = time.perf_counter()
 				error.find_error_signatures(body)
 				times.append(time.perf_counter() - start)
 			return min(times)
 		for unit in ["A", "foo at bar ", " ", "at ", "java.", "System.", "Warning: ", ".js:1:", "Server Error in '",
-				"Warning: a.php on line 1 ", "x.php on line 1 ", "a" * 300 + ".php on line 1"]:
+				"Warning: a.php on line 1 ", "x.php on line 1 ", "a" * 300 + ".php on line 1",
+				# code re-review 4: file names before .js/.rb/.cs, Python frames, more PHP forms
+				"a" * 150 + ".js:1:1 ", "a.", "a.b-", "File \"", "File &quot;" + "x" * 300, "x.inc(1) : eval()'d code on line <i>"]:
 			small = unit * (25000 // len(unit))
 			if(unit == " "):
 				small = "Stack trace:" + small
@@ -142,7 +144,7 @@ class TestSignatures(unittest.TestCase):
 			return "".join("Warning: {}{}.php on line 1\n".format("w" * 140, i) for i in range(n))
 		def best_time(text):
 			times = []
-			for _ in range(2):
+			for _ in range(5):
 				start = time.perf_counter()
 				for s in error.find_error_signatures(text):
 					error.signature_key(s)
@@ -170,6 +172,29 @@ class TestSignatures(unittest.TestCase):
 		found = error.find_error_signatures(text)
 		self.assertIn("SQLSTATE[", found)
 		self.assertIn("You have an error in your SQL syntax", found)
+
+	def test_more_php_error_forms_are_found(self):
+		# Code re-review 4, finding 2
+		for text in [
+			"( ! ) Warning: Undefined variable $x in C:\\wamp64\\www\\x.php on line <i>3</i>",
+			"<b>Warning</b>: bad in <b>/var/www/view.phtml</b> on line <b>4</b>",
+			"Notice: Undefined index: q in /var/www/lib.inc on line 9",
+			"Parse error: syntax error in /var/www/x.php(12) : eval()'d code on line 1",
+			"Deprecated: old() in /var/www/x.php5 on line 2",
+		]:
+			self.assertEqual(len(error.find_error_signatures(text)), 1, text)
+
+	def test_file_names_tell_errors_apart(self):
+		# Code re-review 4, finding 1
+		key = error.signature_key
+		a = error.find_error_signatures("at f (/app/a.js:10:5)")
+		b = error.find_error_signatures("at f (/app/b.js:10:5)")
+		self.assertEqual(a, ["a.js:10:5"])
+		self.assertNotEqual(key(a[0]), key(b[0]))
+		self.assertEqual(error.find_error_signatures("app/models/user.rb:12:in `divide'"), ["user.rb:12:in `"])
+		self.assertEqual(error.find_error_signatures(r"at Foo() in C:\src\Foo.cs:line 12"), ["Foo.cs:line 12"])
+		self.assertIn('File "/app/x.py", line 7', error.find_error_signatures('Traceback (most recent call last):\n  File "/app/x.py", line 7, in f'))
+		self.assertIn("File &quot;/app/x.py&quot;, line 7", error.find_error_signatures("File &quot;/app/x.py&quot;, line 7"))
 
 	def test_ordinary_error_pages_do_not_match(self):
 		for text in [PLAIN_404, "", None, "Warning: your session will expire", "javascript error handler", "see line 4 of the form"]:
@@ -228,7 +253,12 @@ class TestAttack(ErrorTestBase):
 		key = error.signature_key
 		# PHP: the quoted input doesn't matter...
 		self.assertEqual(key("Warning</b>: f(): bad 'x' in <b>/a/x.php</b> on line <b>3"),
-			key("Warning</b>: f(): other 'y' in <b>/a/x.php</b> on line <b>3"))
+			key("Warning</b>: f(): bad 'y' in <b>/a/x.php</b> on line <b>3"))
+		# ...but PHP's own wording does (code re-review 4, finding 3)
+		self.assertNotEqual(key("Warning: Undefined variable $y in /a/x.php on line 7"),
+			key("Warning: A non-numeric value encountered in /a/x.php on line 7"))
+		self.assertEqual(key("Notice: Undefined offset: 3 in /a/x.php on line 7"),
+			key("Notice: Undefined offset: 12 in /a/x.php on line 7"))
 		# ...but the level and function do
 		self.assertNotEqual(key("Notice</b>: Undefined index: q in <b>/a/x.php</b> on line <b>12"),
 			key("Warning</b>: mysqli_query(): bad in <b>/a/x.php</b> on line <b>12"))
@@ -241,7 +271,8 @@ class TestAttack(ErrorTestBase):
 		# followed by "()" later in the message may be quoted input
 		self.assertEqual(key("Warning: bad id 'foo()' in /a/x.php on line 3"),
 			key("Warning: bad id 'bar' in /a/x.php on line 3"))
-		self.assertEqual(key("Warning: PDO::query(): x in /a/x.php on line 3"), "php:warning:PDO::query:/a/x.php on line 3")
+		self.assertEqual(key("Warning: PDO::query(): x in /a/x.php on line 3"), "php:warning:PDO::query:x:/a/x.php on line 3")
+		self.assertEqual(key("<b>Warning</b>: bad 'AAAA' in <b>/a/x.php</b> on line <b>3</b>"[3:]), "php:warning::bad:/a/x.php</b> on line <b>3")
 		# anything else is compared as it is
 		self.assertEqual(key("(FrameworkServlet.java:982)"), "(FrameworkServlet.java:982)")
 
@@ -278,6 +309,22 @@ class TestAttack(ErrorTestBase):
 		zap = FakeZap(lambda line: response(200, notice + warning))
 		reports = error.error_suite(ARGS, zap).attack_url_via_get1_v2(message("/p?a=1", notice))
 		self.assertEqual(len(reports), len(zap.sent))
+
+	def test_different_php_warning_with_the_same_file_and_line_is_new(self):
+		# Code re-review 4, finding 3
+		before = "Warning: Undefined variable $y in /var/www/x.php on line 7"
+		after = "Warning: A non-numeric value encountered in /var/www/x.php on line 7"
+		zap = FakeZap(lambda line: response(200, after))
+		reports = error.error_suite(ARGS, zap).attack_url_via_get1_v2(message("/p?a=1", before))
+		self.assertEqual(len(reports), len(zap.sent))
+
+	def test_new_traceback_on_a_page_with_a_traceback_is_new(self):
+		# Code re-review 4, finding 1
+		def trace(where):
+			return 'Traceback (most recent call last):\n  File "/app/{}.py", line 3, in f\nValueError'.format(where)
+		zap = FakeZap(lambda line: response(500, trace("db" if params(line).get("a") == "" else "view")))
+		reports = error.error_suite(ARGS, zap).attack_url_via_get1_v2(message("/p?a=1", trace("view")))
+		self.assertEqual(len(reports), 1)
 
 	def test_same_error_with_another_line_is_new(self):
 		zap = FakeZap(lambda line: response(200, "<b>Warning</b>: x in <b>/var/www/x.php</b> on line <b>9</b>"))
@@ -370,6 +417,55 @@ class TestFailures(ErrorTestBase):
 		suite = error.error_suite(ARGS, FakeZap(respond, pages))
 		suite.run()
 		self.assertFalse(suite.stopped)
+
+	def test_a_dead_section_does_not_stop_the_run_while_the_target_answers(self):
+		# Code re-review 4, finding 4: /legacy/a, /b, /c all time out, but a
+		# page that answered before still does, so the rest is tested
+		def respond(line):
+			if line.split()[1].startswith("/legacy"):
+				raise Exception("timeout")
+			return response(200, "ok")
+		pages = [message("/ok?a=1")] + [message("/legacy/{}?a=1".format(c)) for c in "abcde"] + [message("/p?a=1")]
+		zap = FakeZap(respond, pages)
+		suite = error.error_suite(ARGS, zap)
+		reports = suite.run()
+		self.assertFalse(suite.stopped)
+		self.assertTrue(any(r.startswith("GET /p?") for r in zap.sent))
+		self.assertIn("1 time(s) 3 pages in a row failed but the target still answered", reports[-1]["basic_description"])
+
+	def test_stops_when_the_target_no_longer_answers(self):
+		state = {"down": False}
+		def respond(line):
+			if state["down"]:
+				raise Exception("gone")
+			if line.split()[1].startswith("/last"):
+				state["down"] = True
+			return response(200, "ok")
+		pages = [message("/ok?a=1"), message("/last?a=1")] + [message("/p{}?a=1".format(i)) for i in range(6)]
+		suite = error.error_suite(ARGS, FakeZap(respond, pages))
+		reports = suite.run()
+		self.assertTrue(suite.stopped)
+		self.assertIn("stopped after 3 pages", reports[-1]["basic_description"])
+
+	def test_an_error_in_the_checks_keeps_the_page_findings(self):
+		# Code re-review 4, finding 5
+		zap = FakeZap(lambda line: response(500, TOMCAT_500))
+		suite = error.error_suite(ARGS, zap)
+		real = error.find_error_signatures
+		calls = {"n": 0}
+		def flaky(text):
+			calls["n"] += 1
+			if calls["n"] == 3:
+				raise ValueError("bug")
+			return real(text)
+		error.find_error_signatures = flaky
+		try:
+			reports = suite.attack_url_via_get1_v2(message("/p?a=1"))
+		finally:
+			error.find_error_signatures = real
+		self.assertEqual(len(reports), len(zap.sent) - 1)
+		self.assertEqual(suite.failures, 0)
+		self.assertEqual(suite.analysis_failures, 1)
 
 	def test_unreadable_messages_do_not_stop_it(self):
 		zap = FakeZap(lambda line: response(500, TOMCAT_500), [{"requestHeader": "nonsense"}] * 25 + [message("/p?a=1")])

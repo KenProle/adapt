@@ -52,17 +52,22 @@ ERROR_SIGNATURES = [
 	r"Exception in thread \"",
 	# JDBC drivers outside java.*
 	r"\b(?:org\.postgresql|com\.mysql|org\.mariadb|com\.microsoft\.sqlserver|oracle\.jdbc|org\.h2|org\.hsqldb|org\.sqlite)\.[\w.$]{1,150}?(?:Exception|Error)\b",
-	# Python, including Werkzeug's debugger: "Traceback <em>(most recent call last)</em>"
+	# Python, including Werkzeug's debugger: "Traceback <em>(most recent call last)</em>",
+	# and each frame, so a new error on a page that already shows a traceback
+	# is told apart by where it happened
 	r"Traceback\s{0,5}(?:<\w{1,10}>\s{0,5})?\(most recent call last\)",
-	# .NET
+	r"File (?:\"|&quot;)[^\"&<\r\n]{1,256}(?:\"|&quot;), line \d{1,7}",
+	# .NET. File-and-line patterns below include the file name, so two errors
+	# in different files aren't taken for the same one. They start at the
+	# start of a name only, so each position is tried once
 	r"\bSystem\.[\w.]{1,150}?Exception\b",
 	r"Server Error in '[^'\r\n]{0,256}' Application",
-	r"\.(?:cs|vb):line \d{1,7}",
+	r"(?<![\w.$-])[\w.$-]{1,100}\.(?:cs|vb):line \d{1,7}",
 	# PHP (errors with a level, file and line are found by find_php_errors)
 	r"Stack trace:\s{0,20}(?:<br\s{0,5}/?>\s{0,20})?#0 ",
 	# Ruby (3.4+ quotes the method with ' instead of `), Node.js
-	r"\.rb:\d{1,7}:in [`']",
-	r"\.js:\d{1,7}:\d{1,7}\b",
+	r"(?<![\w.$-])[\w.$-]{1,100}\.rb:\d{1,7}:in [`']",
+	r"(?<![\w.$-])[\w.$-]{1,100}\.js:\d{1,7}:\d{1,7}\b",
 	# Databases
 	r"You have an error in your SQL syntax",
 	r"\bORA-\d{5}\b",
@@ -94,8 +99,10 @@ MAX_FAILED_PAGES_IN_A_ROW = 3
 # found in two linear passes rather than one pattern with a long gap: every
 # file-and-line, then the nearest level word before it, within PHP_WINDOW.
 _PHP_LEVEL_RE = re.compile(r"\b(?:PHP\s{1,5})?(Fatal error|Parse error|Warning|Notice|Deprecated)(?:</b>)?:", re.IGNORECASE)
-# Starts at the start of a token only, so each position is tried once
-_PHP_LOCATION_RE = re.compile(r"(?<![^\s<>'\"])[^\s<>'\"]{1,256}\.php(?:</b>)? on line (?:<b>)?\d{1,7}", re.IGNORECASE)
+# Starts at the start of a token only, so each position is tried once. Covers
+# .php, .php5, .phtml and .inc files, eval()'d code, and the line number in
+# <b> (PHP's HTML errors) or <i> (Xdebug's, as on WAMP and XAMPP)
+_PHP_LOCATION_RE = re.compile(r"(?<![^\s<>'\"])[^\s<>'\"]{1,256}\.(?:php\d?|phtml|inc)(?:</[bi]>)?(?:\(\d{1,7}\) : eval\(\)'d code)? on line (?:<[bi]>)?\d{1,7}", re.IGNORECASE)
 PHP_WINDOW = 4096
 
 def find_php_errors(text):
@@ -138,15 +145,25 @@ def signature_key(signature):
 
 	A PHP error's message can quote the input, so an error that is on every
 	page would look new on each attack: it is compared by its level, the
-	function it names and its file and line instead. No other pattern can
-	match echoed input (they match fixed text, names and numbers), so those
-	are compared as they are."""
+	function it names, the start of its message and its file and line
+	instead. The start of the message is PHP's own wording, up to the first
+	quote, colon, bracket, "$" or tag, where a value would begin ("Undefined
+	variable", "A non-numeric value encountered"), without digits. No other
+	pattern can match echoed input (they match fixed text, names and
+	numbers), so those are compared as they are."""
 	level = _PHP_KEY_RE.match(signature)
 	if(level):
-		location = _PHP_LOCATION_RE.search(signature, max(0, len(signature) - 300))
+		location = _PHP_LOCATION_RE.search(signature, max(0, len(signature) - 400))
 		if(location):
-			return "php:{}:{}:{}".format(level.group(1).lower(), level.group(2) or "", location.group(0))
+			message = signature[level.end():location.start()].lstrip(" :")
+			wording = _PHP_VALUE_START_RE.split(message, maxsplit=1)[0]
+			wording = " ".join(re.sub(r"\d", "", wording[:200]).split()).lower()
+			if(wording.endswith(" in") or wording == "in"):
+				wording = wording[:-2].rstrip()
+			return "php:{}:{}:{}:{}".format(level.group(1).lower(), level.group(2) or "", wording[:80], location.group(0))
 	return signature
+
+_PHP_VALUE_START_RE = re.compile(r"['\"(:$<]")
 
 def status_code(response_header):
 	"""Return the status code from a response's status line, or None."""
@@ -175,12 +192,30 @@ class error_suite():
 		self.pages_cut_short = 0
 		self.failed_pages_in_a_row = 0
 		self.stopped = False
+		# The unmodified request of the last page that answered. Pages next
+		# to each other often share a backend, so failed pages in a row may
+		# be one dead section of the site: before stopping, this is sent
+		# again, and if it still answers, testing goes on
+		self.last_answered = None
+		self.went_on = 0
+		self.analysis_failures = 0  # errors in err_002's own checks or report
+
+	def __still_answering(self):
+		try:
+			resp = self.zapper.send_request(self.last_answered)
+			return status_code(resp.get('responseHeader')) is not None
+		except Exception:
+			return False
 
 	def __should_stop(self):
 		# Checked before the next page, so "stopped" means something was
 		# actually skipped
 		if(self.failed_pages_in_a_row >= MAX_FAILED_PAGES_IN_A_ROW):
-			self.stopped = True
+			if(self.last_answered is not None and self.__still_answering()):
+				self.went_on += 1
+				self.failed_pages_in_a_row = 0
+			else:
+				self.stopped = True
 		return self.stopped
 
 	def __failed(self, what, reason, kind="request"):
@@ -196,6 +231,8 @@ class error_suite():
 			self.in_a_row += 1
 		elif(kind == "unbuilt"):
 			self.unbuilt += 1
+		elif(kind == "analysis"):
+			self.analysis_failures += 1
 		else:
 			self.unreadable += 1
 		if(self.first_failure is None):
@@ -247,16 +284,21 @@ class error_suite():
 					if( status_code(resp.get('responseHeader')) is None ):
 						self.__failed(where, "the response has no HTTP status line")
 						continue
-					self.in_a_row = 0
-					answered += 1
-					responseBody = str(resp.get('responseBody', ""))
-					new = [s for s in find_error_signatures( responseBody ) if signature_key(s) not in ref_keys]
 				except Exception as e:
 					self.__failed(where, type(e).__name__)
 					continue
-				if( new ):
-					report = create_report("err_002", "Found exception in HTTP response", "medium", req1 , 1.0, ["Matched: "+new[0], responseBody], owasp_association="6")
-					report_list.append( report )
+				self.in_a_row = 0
+				answered += 1
+				# A failure in err_002's own checks says nothing about ZAP or
+				# the target: it is counted apart and keeps the page's reports
+				try:
+					responseBody = str(resp.get('responseBody', ""))
+					new = [s for s in find_error_signatures( responseBody ) if signature_key(s) not in ref_keys]
+					if( new ):
+						report = create_report("err_002", "Found exception in HTTP response", "medium", req1 , 1.0, ["Matched: "+new[0], responseBody], owasp_association="6")
+						report_list.append( report )
+				except Exception as e:
+					self.__failed(where, type(e).__name__, kind="analysis")
 			# Attack one parameter at a time: put this one back before the next
 			req_copy.path_params[k] = ref_val
 			if( cut_short ):
@@ -268,6 +310,7 @@ class error_suite():
 			self.failed_pages_in_a_row += 1
 		elif( answered ):
 			self.failed_pages_in_a_row = 0
+			self.last_answered = ref_zapmsg['requestHeader'] + ref_zapmsg['requestBody']
 		return report_list
 
 
@@ -300,13 +343,15 @@ class error_suite():
 					report_list += reports
 			if(self.args["adapt_general"]["verbose"]):bar.finish()
 
-		if(self.failures or self.unreadable or self.unbuilt):
+		if(self.failures or self.unreadable or self.unbuilt or self.analysis_failures):
 			# Recorded as an error entry, so skipped requests can't look
 			# like a clean result
 			from owasp_suite import create_report
 			parts = []
 			if(self.stopped):
-				parts.append("stopped after {} pages in a row on which every request failed, so the remaining pages weren't tested".format(MAX_FAILED_PAGES_IN_A_ROW))
+				parts.append("stopped after {} pages in a row on which every request failed and no earlier page answered again, so the remaining pages weren't tested".format(MAX_FAILED_PAGES_IN_A_ROW))
+			if(self.went_on):
+				parts.append("{} time(s) {} pages in a row failed but the target still answered, so testing went on".format(self.went_on, MAX_FAILED_PAGES_IN_A_ROW))
 			if(self.pages_cut_short):
 				parts.append("{} page(s) cut short after {} failed requests in a row".format(self.pages_cut_short, MAX_FAILURES_IN_A_ROW))
 			if(self.failures):
@@ -315,6 +360,8 @@ class error_suite():
 				parts.append("{} attack request(s) couldn't be written and weren't sent".format(self.unbuilt))
 			if(self.unreadable):
 				parts.append("{} spider message(s) couldn't be read and were skipped".format(self.unreadable))
+			if(self.analysis_failures):
+				parts.append("{} response(s) couldn't be checked".format(self.analysis_failures))
 			msg = "err_002: {}; the first: {}".format("; ".join(parts), self.first_failure)
 			print("ADAPT: "+msg, file=sys.stderr)
 			report_list.append(create_report("err_002", "ERROR: "+msg, error=True))
