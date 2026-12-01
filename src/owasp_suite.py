@@ -23,7 +23,7 @@ try:
 	from welch import welch_ttest
 	import itertools, math, os, errno, json, signal, socket, ssl, sys, traceback
 	from aprint import aprint
-	from urllib.parse import urlparse
+	from urllib.parse import urldefrag, urlparse
 	from difflib import SequenceMatcher
 	from wig.wig import wig
 	# wig's HTMLStripper breaks on newer Pythons (issue #8)
@@ -45,7 +45,11 @@ except Exception as e:
 
 from pprint import pprint
 
-NMAP_ERROR_URL_PATTERN = r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"
+# A URL in nmap's error-pages output: URL characters only, ending at whitespace
+# or the end of the text. A URL with any other character in it (such as "\" or
+# "<") is skipped whole rather than cut short, so the "@"/"\" filter in
+# config_002 still sees it and a shortened URL is never fetched.
+NMAP_ERROR_URL_PATTERN = r"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+(?=\s|$)"
 
 def __type_check(val, t):
 	if(type(val) == t):
@@ -379,6 +383,8 @@ class owasp_suite():
 				# fallback disagree about the host, so skip such URLs
 				if ("@" in u or "\\" in u):
 					continue
+				# Fetching drops the fragment, so /a#top and /a#x are one page
+				u = urldefrag(u).url
 				try:
 					if (urlparse(u).hostname == host and u not in urls):
 						urls.append(u)

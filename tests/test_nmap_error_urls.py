@@ -40,9 +40,17 @@ class NmapErrorUrlsTest(unittest.TestCase):
 		text = "http://example.test/a-b_~?x=1&y=$2;z=%20#fragment"
 		self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, text), [text])
 
-	def test_stops_at_non_url_characters(self):
-		text = "http://example.test/a<bad>^`\\"
-		self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, text), ["http://example.test/a"])
+	def test_skips_urls_with_non_url_characters_whole(self):
+		# Cut short, these would pass the host check as a URL nmap never listed
+		for text in ("http://example.test/a<bad>^`", "http://example.test\\@evil.example/x", "http://example.test/s?q=<x>"):
+			with self.subTest(text=text):
+				self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, text), [])
+
+	def test_finds_each_url_in_nmap_output(self):
+		section = (": \n|   \n|   Error Code: 404\n|_  http://example.test:8080/missing\n"
+			"|   Error Code: 500\n|   http://example.test:8080/a?b=1#top\n")
+		self.assertEqual(re.findall(NMAP_ERROR_URL_PATTERN, section),
+			["http://example.test:8080/missing", "http://example.test:8080/a?b=1#top"])
 
 
 if __name__ == "__main__":
