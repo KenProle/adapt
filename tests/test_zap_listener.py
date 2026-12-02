@@ -241,9 +241,15 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		zap.printer = mock.Mock()
 		return zap
 
-	def wait(self, zap, opener, states):
+	def wait(self, zap, opener, states, accepts=False):
+		"""accepts: whether a plain TCP connect to the port succeeds"""
 		req = zap_interface.urllib.request.Request("http://127.0.0.1:8090/JSON/core/view/version/", headers={"X-ZAP-API-Key": zap.api_key})
+		if(accepts):
+			self.connects = mock.MagicMock()
+		else:
+			self.connects = mock.MagicMock(side_effect=ConnectionRefusedError("refused"))
 		with mock.patch.object(zap_interface.zap_listener, "listener_state", side_effect=states), \
+				mock.patch.object(zap_interface.socket, "create_connection", self.connects), \
 				mock.patch.object(zap_interface.time, "sleep"):
 			return zap._AdaptZap__wait_for_api(req, opener, zap_interface.time.monotonic())
 
@@ -286,23 +292,62 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertIn("/proc/net/tcp", str(ctx.exception))
 		self.assertNotIn("s3cr3t-key", str(ctx.exception))
 
-	def test_launcher_exited_zero_warns_and_then_sends(self):
+	def test_launcher_exited_zero_without_a_confirmed_listener_is_an_error(self):
+		for state in (zap_listener.NO_LISTENER, zap_listener.OURS, zap_listener.NOT_OURS):
+			zap, opener = self.make_zap(), FakeOpener()
+			zap.p = FakeProcess([0])
+			with self.assertRaises(Exception) as ctx:
+				self.wait(zap, opener, [state])
+			self.assertEqual(opener.requests, [])
+			self.assertIn("launch command exited before ZAP was listening", str(ctx.exception))
+			self.assertIn("8090", str(ctx.exception))
+			self.assertNotIn("s3cr3t-key", str(ctx.exception))
+
+	def test_launcher_exited_zero_where_the_check_is_unavailable_warns_and_sends(self):
 		zap, opener = self.make_zap(), FakeOpener()
 		zap.p = FakeProcess([0])
 		with mock.patch("sys.stderr") as err:
-			version = self.wait(zap, opener, [])   # the check must not be consulted
+			version = self.wait(zap, opener, [zap_listener.UNAVAILABLE])
 		self.assertEqual(version, "2.17.0")
 		self.assertEqual(len(opener.requests), 1)
 		self.assertIn("WARNING", self.stderr_text(err))
 
-	def test_launcher_exiting_between_the_poll_and_the_check_is_not_an_error(self):
+	def test_launcher_exiting_zero_between_the_poll_and_the_check_is_an_error(self):
 		zap, opener = self.make_zap(), FakeOpener()
 		zap.p = FakeProcess([None, 0])   # running at the loop's poll, exited at the re-poll
-		with mock.patch("sys.stderr") as err:
-			version = self.wait(zap, opener, [zap_listener.NOT_OURS])
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.NOT_OURS])
+		self.assertEqual(opener.requests, [])
+		self.assertIn("launch command exited before ZAP was listening", str(ctx.exception))
+
+	def test_foreign_listener_while_the_launcher_runs_says_so(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.NOT_OURS])
+		self.assertIn("didn't start", str(ctx.exception))
+
+	def test_a_connection_the_check_cannot_see_is_refused_without_a_request(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.NO_LISTENER, zap_listener.NO_LISTENER], accepts=True)
+		self.assertEqual(opener.requests, [])
+		self.assertIn("can't see", str(ctx.exception))
+		self.assertNotIn("s3cr3t-key", str(ctx.exception))
+		self.connects.assert_called_once()
+		self.assertEqual(self.connects.call_args.args[0], ("127.0.0.1", 8090))
+
+	def test_a_connection_to_a_zap_that_just_bound_the_port_is_fine(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		version = self.wait(zap, opener, [zap_listener.NO_LISTENER, zap_listener.OURS], accepts=True)
 		self.assertEqual(version, "2.17.0")
 		self.assertEqual(len(opener.requests), 1)
-		self.assertIn("WARNING", self.stderr_text(err))
+
+	def test_refused_connect_keeps_waiting_until_the_listener_is_ours(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		version = self.wait(zap, opener, [zap_listener.NO_LISTENER, zap_listener.NO_LISTENER, zap_listener.OURS])
+		self.assertEqual(version, "2.17.0")
+		self.assertEqual(len(opener.requests), 1)
+		self.assertEqual(self.connects.call_count, 2)
 
 	def test_launcher_failing_between_the_poll_and_the_check_reports_the_exit(self):
 		zap, opener = self.make_zap(), FakeOpener()
@@ -363,7 +408,11 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		def popen(cmd, **kw):
 			started.append(cmd)
 			return FakeProcess()
-		with tempfile.TemporaryDirectory() as d, 				mock.patch("sys.stderr") as err, 				mock.patch.object(zap_interface.subprocess, "Popen", popen), 				mock.patch.object(zap, "_AdaptZap__wait_for_api", lambda *a: "2.17.0"), 				mock.patch.object(zap, "_AdaptZap__protect_zap_home", return_value=d):
+		with tempfile.TemporaryDirectory() as d, \
+				mock.patch("sys.stderr") as err, \
+				mock.patch.object(zap_interface.subprocess, "Popen", popen), \
+				mock.patch.object(zap, "_AdaptZap__wait_for_api", lambda *a: "2.17.0"), \
+				mock.patch.object(zap, "_AdaptZap__protect_zap_home", return_value=d):
 			zap.open()
 		cmd = started[0]
 		self.assertEqual(cmd.count("-host"), 1)

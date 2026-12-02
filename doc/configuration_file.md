@@ -117,8 +117,13 @@ ZAP:
 		it sends the API key, and refuses to start if another local process holds the port.
 		The ZAP process may be a child of the one ADAPT launched; that is accepted. If /proc/net/tcp
 		exists but can't be read, ADAPT stops rather than send the key unchecked.
-		Where /proc/net/tcp doesn't exist (macOS), or when the ZAP launch command starts ZAP in the
-		background and exits, it can't check and prints a warning instead.
+		On Linux, zap_general.path must keep ZAP in the foreground (zap.sh does: it execs Java, or runs
+		it as a child). ADAPT stops with an error, and sends no key, if the launch command exits before
+		ZAP is listening (ZAP does that when its port is taken), or if something accepts connections on
+		the port that ADAPT's check can't see (for example where /proc/net/tcp doesn't list sockets).
+		So don't hand ZAP to the background, a container or a port forwarder.
+		Only where /proc/net/tcp doesn't exist (macOS) can ADAPT not check; it prints a warning and
+		then also accepts a launch command that starts ZAP in the background and exits.
 		A '-host' in zap_general.opts is ignored (with a warning): ADAPT always passes -host 127.0.0.1.
 
 	exclude : Space separated list of all paths that are to be excluded from testing/directory traversal/injection.

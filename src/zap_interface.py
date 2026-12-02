@@ -277,42 +277,65 @@ class AdaptZap():
 		print("ADAPT: WARNING: not checking that the process listening on {}:{} is the ZAP ADAPT started ({}); "
 			"ZAP's API key goes to whatever listens there".format(self.host, self.port, why), file=sys.stderr)
 
+	def __launcher_exited_error(self):
+		return Exception("ZAP's launch command exited before ZAP was listening on 127.0.0.1:{} (ZAP exits like this when its port is "
+			"already taken), so ADAPT stopped rather than send ZAP's API key unchecked. zap_general.path must run ZAP in the "
+			"foreground, as zap.sh does.".format(self.port))
+
+	def __port_accepts_connections(self):
+		# A plain connect, no data and no key: does anything accept connections there?
+		try:
+			with socket.create_connection(("127.0.0.1", int(self.port)), timeout=1):
+				return True
+		except OSError:
+			return False
+
 	def __wait_for_api(self, version_req, opener, start):
 		next_report = 15
 		launcher_exited = False
 		check_owner = True
 		while(True):
 			exit_code = self.p.poll()
-			if(exit_code is not None and not launcher_exited):
-				if(exit_code != 0):
-					raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
-				# A launcher that starts ZAP in the background and exits 0:
-				# keep polling the API instead of treating it as a failure.
-				launcher_exited = True
-				msg = "the ZAP launch command exited (code 0); assuming it started ZAP in the background. ADAPT can't stop that ZAP process itself."
-				print("ADAPT: "+msg, file=sys.stderr)
-				if(check_owner):
-					check_owner = False
-					self.__warn_no_owner_check("the launch command exited, so its process id isn't ZAP's")
 			# Before the key goes anywhere: is whatever listens on our port the ZAP we started?
-			may_send = True
+			state = None
 			if(check_owner):
 				state = zap_listener.listener_state(self.port, self.p.pid)
 				if(state == zap_listener.UNAVAILABLE):
 					check_owner = False
 					self.__warn_no_owner_check("this system has no /proc/net/tcp")
-				elif(state == zap_listener.UNREADABLE):
+			if(exit_code is not None and not launcher_exited):
+				if(exit_code != 0):
+					raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
+				if(check_owner):
+					raise self.__launcher_exited_error()
+				# Only where the owner can't be checked (no /proc/net/tcp): a launcher that
+				# starts ZAP in the background and exits 0, so keep polling the API
+				launcher_exited = True
+				msg = "the ZAP launch command exited (code 0); assuming it started ZAP in the background. ADAPT can't stop that ZAP process itself."
+				print("ADAPT: "+msg, file=sys.stderr)
+			may_send = True
+			if(check_owner):
+				if(state == zap_listener.UNREADABLE):
 					raise Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp can't be read, "
 						"so it won't send ZAP's API key.".format(self.port))
-				elif(state == zap_listener.NOT_OURS and self.p.poll() is not None):
-					# The launcher exited since the poll above (it may have started ZAP in
-					# the background), so its pid isn't ZAP's: handle that at the top of the loop
-					continue
 				elif(state == zap_listener.NOT_OURS):
-					raise Exception("Another local process is listening on port {} (127.0.0.1), not the ZAP that ADAPT started. "
-						"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
-				else:
-					may_send = (state == zap_listener.OURS)   # no listener yet: keep waiting
+					# Say why if the launcher has exited since the poll above
+					exit_code = self.p.poll()
+					if(exit_code is None):
+						raise Exception("A process that ADAPT didn't start, or one it can't see as ZAP's, is listening on port {} (127.0.0.1). "
+							"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
+					if(exit_code != 0):
+						raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
+					raise self.__launcher_exited_error()
+				elif(state == zap_listener.NO_LISTENER):
+					may_send = False   # not listening yet: keep waiting, unless something is there that the check can't see
+					if(self.__port_accepts_connections()):
+						# ZAP may have bound the port since the check; look again
+						if(zap_listener.listener_state(self.port, self.p.pid) == zap_listener.OURS):
+							may_send = True
+						else:
+							raise Exception("Something is listening on port {} (127.0.0.1), but ADAPT's ownership check can't see who "
+								"(this system's /proc/net/tcp doesn't list it for ZAP), so it won't send ZAP's API key.".format(self.port))
 			try:
 				if(not may_send):
 					raise ConnectionError("not listening yet")

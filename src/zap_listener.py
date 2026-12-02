@@ -31,6 +31,8 @@ UNREADABLE = "unreadable"         # /proc/net/tcp exists but can't be read: can'
 # Local addresses in /proc/net/tcp{,6} that accept a connection to 127.0.0.1.
 # Each 32-bit word is printed little-endian, so 127.0.0.1 is 0100007F.
 _TCP4_ADDRESSES = {"0100007F", "00000000"}
+# /proc/net/tcp6 doesn't show IPV6_V6ONLY, so a listener on [::] that only takes
+# IPv6 connections is counted too: conservative, it can only cause a refusal.
 _TCP6_ADDRESSES = {
 	"00000000" * 4,                                # ::
 	"0000000000000000" + "FFFF0000" + "0100007F",  # ::ffff:127.0.0.1
