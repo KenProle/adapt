@@ -36,6 +36,7 @@ _TCP4_ADDRESSES = {"0100007F", "00000000"}
 _TCP6_ADDRESSES = {
 	"00000000" * 4,                                # ::
 	"0000000000000000" + "FFFF0000" + "0100007F",  # ::ffff:127.0.0.1
+	"0000000000000000" + "FFFF0000" + "00000000",  # ::ffff:0.0.0.0 (an IPv4 wildcard seen on a v6 socket)
 }
 _LISTEN = "0A"
 _MAX_TABLE_BYTES = 4 * 1024 * 1024   # a busy host has thousands of rows, not millions
@@ -49,7 +50,10 @@ def _listener_inodes(table_path, addresses, port):
 	if the table can't be read."""
 	inodes = set()
 	with open(table_path, "r", encoding="ascii", errors="replace") as table:
-		text = table.read(_MAX_TABLE_BYTES)
+		text = table.read(_MAX_TABLE_BYTES + 1)
+	if(len(text) > _MAX_TABLE_BYTES):
+		# a partial table could hide a listener: treat it as unreadable
+		raise OSError("{} is longer than {} bytes".format(table_path, _MAX_TABLE_BYTES))
 	for line in text.splitlines()[1:]:   # the first line is the header
 		fields = line.split()
 		if(len(fields) < 10 or fields[3] != _LISTEN):

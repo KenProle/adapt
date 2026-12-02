@@ -43,6 +43,7 @@ LOOPBACK4 = "0100007F"
 ANY4 = "00000000"
 ANY6 = "00000000" * 4
 MAPPED6 = "0000000000000000FFFF00000100007F"
+MAPPED_ANY6 = "0000000000000000FFFF000000000000"   # ::ffff:0.0.0.0
 LOOPBACK6 = "00000000000000000000000001000000"   # ::1
 
 
@@ -118,6 +119,19 @@ class ListenerStateTest(unittest.TestCase):
 	def test_another_pid_on_ipv4_mapped_loopback(self):
 		with FakeProc(tcp=[], tcp6=[row(0, MAPPED6, PORT, inode=2000)], fds={OUR_PID: [1], OTHER_PID: [2000]}) as p:
 			self.assertEqual(p.state(), zap_listener.NOT_OURS)
+
+	def test_another_pid_on_the_ipv4_mapped_wildcard(self):
+		with FakeProc(tcp=[], tcp6=[row(0, MAPPED_ANY6, PORT, inode=2000)], fds={OUR_PID: [1], OTHER_PID: [2000]}) as p:
+			self.assertEqual(p.state(), zap_listener.NOT_OURS)
+
+	def test_a_table_longer_than_the_cap_is_unreadable(self):
+		tcp = [row(0, LOOPBACK4, PORT+1, inode=3000)] * 3 + [row(1, LOOPBACK4, PORT, inode=1000)]
+		with FakeProc(tcp=tcp, tcp6=[], fds={OUR_PID: [1000]}) as p:
+			size = os.path.getsize(os.path.join(p.root, "net", "tcp"))
+			with mock.patch.object(zap_listener, "_MAX_TABLE_BYTES", size - 10):
+				self.assertEqual(p.state(), zap_listener.UNREADABLE)
+			with mock.patch.object(zap_listener, "_MAX_TABLE_BYTES", size):   # exactly the cap is complete
+				self.assertEqual(p.state(), zap_listener.OURS)
 
 	def test_ours_on_several_addresses(self):
 		with FakeProc(tcp=[row(0, ANY4, PORT, inode=1000)], tcp6=[row(0, ANY6, PORT, inode=1001)],
@@ -302,6 +316,43 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 			self.assertIn("launch command exited before ZAP was listening", str(ctx.exception))
 			self.assertIn("8090", str(ctx.exception))
 			self.assertNotIn("s3cr3t-key", str(ctx.exception))
+
+	def refused_after_connect(self, recheck, polls=(None,)):
+		zap, opener = self.make_zap(), FakeOpener()
+		zap.p = FakeProcess(list(polls))
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.NO_LISTENER, recheck], accepts=True)
+		self.assertEqual(opener.requests, [])
+		self.assertNotIn("s3cr3t-key", str(ctx.exception))
+		return str(ctx.exception)
+
+	def test_connect_path_recheck_not_ours_with_the_launcher_running(self):
+		self.assertIn("didn't start", self.refused_after_connect(zap_listener.NOT_OURS))
+
+	def test_connect_path_recheck_not_ours_after_the_launcher_exited_zero(self):
+		# the loop's poll still saw it running; the re-poll sees it gone
+		msg = self.refused_after_connect(zap_listener.NOT_OURS, polls=(None, 0))
+		self.assertIn("launch command exited before ZAP was listening", msg)
+
+	def test_connect_path_recheck_not_ours_after_the_launcher_failed(self):
+		self.assertIn("exited during startup", self.refused_after_connect(zap_listener.NOT_OURS, polls=(None, 3)))
+
+	def test_connect_path_recheck_unreadable(self):
+		self.assertIn("can't be read", self.refused_after_connect(zap_listener.UNREADABLE))
+
+	def test_connect_path_recheck_no_listener(self):
+		self.assertIn("can't see who", self.refused_after_connect(zap_listener.NO_LISTENER))
+
+	def test_init_pins_the_host_and_warns_about_a_different_one(self):
+		for host, warns in (("http://localhost", True), ("http://127.0.0.1", False)):
+			args = {
+				"adapt_general": {"verbose": False, "target_name": "http://t", "context_name": "http://t", "auth_module": "no_such_module.py", "username": "u", "password": "p"},
+				"zap_general": {"host": host, "port": "8090", "api_key": "k", "path": "zap.sh", "opts": [], "close_on_finish": False, "excluded": []},
+			}
+			with mock.patch("sys.stderr") as err, 					mock.patch.object(zap_interface.AdaptZap, "open", return_value=True), 					mock.patch.object(zap_interface.AdaptZap, "connect", return_value=True), 					mock.patch.object(zap_interface.AdaptZap, "_AdaptZap__setup_context", return_value=1):
+				zap = zap_interface.AdaptZap(args)
+			self.assertEqual(zap.host, "http://127.0.0.1")
+			self.assertEqual(self.stderr_text(err).count("WARNING"), 1 if warns else 0)
 
 	def test_launcher_exited_zero_where_the_check_is_unavailable_warns_and_sends(self):
 		zap, opener = self.make_zap(), FakeOpener()

@@ -64,7 +64,10 @@ class AdaptZap():
 		self.args = args
 		self.printer = aprint(self.args["adapt_general"]["verbose"], "zap_interface")
 
-		self.host = self.args["zap_general"]["host"]
+		# ZAP is started with -host 127.0.0.1, so connect there whatever the config says
+		self.host = "http://127.0.0.1"
+		if(self.args["zap_general"].get("host") != self.host):
+			print("ADAPT: WARNING: ignoring zap_general.host {!r}: ADAPT binds ZAP to 127.0.0.1 and connects there".format(self.args["zap_general"].get("host")), file=sys.stderr)
 		self.port = self.args["zap_general"]["port"]
 		self.api_key = self.args["zap_general"]["api_key"]
 		if(self.api_key is None):
@@ -282,6 +285,25 @@ class AdaptZap():
 			"already taken), so ADAPT stopped rather than send ZAP's API key unchecked. zap_general.path must run ZAP in the "
 			"foreground, as zap.sh does.".format(self.port))
 
+	def __listener_refusal(self, state):
+		"""The error for a listener state that must stop ADAPT before it sends the
+		key: UNREADABLE, NOT_OURS, or (NO_LISTENER/UNAVAILABLE after something
+		accepted a connection) a listener the check can't see."""
+		if(state == zap_listener.UNREADABLE):
+			return Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp can't be read, "
+				"so it won't send ZAP's API key.".format(self.port))
+		if(state == zap_listener.NOT_OURS):
+			# Say why if the launcher has exited since the loop's poll
+			exit_code = self.p.poll()
+			if(exit_code is None):
+				return Exception("A process that ADAPT didn't start, or one it can't see as ZAP's, is listening on port {} (127.0.0.1). "
+					"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
+			if(exit_code != 0):
+				return Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
+			return self.__launcher_exited_error()
+		return Exception("Something is listening on port {} (127.0.0.1), but ADAPT's ownership check can't see who "
+			"(this system's /proc/net/tcp doesn't list it for ZAP), so it won't send ZAP's API key.".format(self.port))
+
 	def __port_accepts_connections(self):
 		# A plain connect, no data and no key: does anything accept connections there?
 		try:
@@ -315,27 +337,17 @@ class AdaptZap():
 				print("ADAPT: "+msg, file=sys.stderr)
 			may_send = True
 			if(check_owner):
-				if(state == zap_listener.UNREADABLE):
-					raise Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp can't be read, "
-						"so it won't send ZAP's API key.".format(self.port))
-				elif(state == zap_listener.NOT_OURS):
-					# Say why if the launcher has exited since the poll above
-					exit_code = self.p.poll()
-					if(exit_code is None):
-						raise Exception("A process that ADAPT didn't start, or one it can't see as ZAP's, is listening on port {} (127.0.0.1). "
-							"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
-					if(exit_code != 0):
-						raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
-					raise self.__launcher_exited_error()
+				if(state in (zap_listener.UNREADABLE, zap_listener.NOT_OURS)):
+					raise self.__listener_refusal(state)
 				elif(state == zap_listener.NO_LISTENER):
 					may_send = False   # not listening yet: keep waiting, unless something is there that the check can't see
 					if(self.__port_accepts_connections()):
 						# ZAP may have bound the port since the check; look again
-						if(zap_listener.listener_state(self.port, self.p.pid) == zap_listener.OURS):
+						recheck = zap_listener.listener_state(self.port, self.p.pid)
+						if(recheck == zap_listener.OURS):
 							may_send = True
 						else:
-							raise Exception("Something is listening on port {} (127.0.0.1), but ADAPT's ownership check can't see who "
-								"(this system's /proc/net/tcp doesn't list it for ZAP), so it won't send ZAP's API key.".format(self.port))
+							raise self.__listener_refusal(recheck)
 			try:
 				if(not may_send):
 					raise ConnectionError("not listening yet")
