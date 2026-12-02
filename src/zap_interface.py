@@ -23,6 +23,7 @@ import os, sys, stat, contextlib, tempfile, time, datetime, logging, subprocess,
 from zapv2 import ZAPv2
 from aprint import aprint
 from progress import ProgressBar
+import zap_listener
 
 # A logout keyword as a word of its own in a URL path: logout, log-out,
 # log_out, logoff, signout, sign-off, ... in any case, either after a
@@ -272,9 +273,14 @@ class AdaptZap():
 			self.zap.context.exclude_from_context(context_name, logout)
 		return contextid
 
-	def __wait_for_api(self, version_url, opener, start):
+	def __warn_no_owner_check(self, why):
+		print("ADAPT: WARNING: not checking that the process listening on {}:{} is the ZAP ADAPT started ({}); "
+			"ZAP's API key goes to whatever listens there".format(self.host, self.port, why), file=sys.stderr)
+
+	def __wait_for_api(self, version_req, opener, start):
 		next_report = 15
 		launcher_exited = False
+		check_owner = True
 		while(True):
 			exit_code = self.p.poll()
 			if(exit_code is not None and not launcher_exited):
@@ -285,8 +291,25 @@ class AdaptZap():
 				launcher_exited = True
 				msg = "the ZAP launch command exited (code 0); assuming it started ZAP in the background. ADAPT can't stop that ZAP process itself."
 				print("ADAPT: "+msg, file=sys.stderr)
+				if(check_owner):
+					check_owner = False
+					self.__warn_no_owner_check("the launch command exited, so its process id isn't ZAP's")
+			# Before the key goes anywhere: is whatever listens on our port the ZAP we started?
+			may_send = True
+			if(check_owner):
+				state = zap_listener.listener_state(self.port, self.p.pid)
+				if(state == zap_listener.UNAVAILABLE):
+					check_owner = False
+					self.__warn_no_owner_check("this system has no /proc/net/tcp")
+				elif(state == zap_listener.NOT_OURS):
+					raise Exception("Another local process is listening on port {} (127.0.0.1), not the ZAP that ADAPT started. "
+						"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
+				else:
+					may_send = (state == zap_listener.OURS)   # no listener yet: keep waiting
 			try:
-				with opener.open(version_url, timeout=2) as resp:
+				if(not may_send):
+					raise ConnectionError("not listening yet")
+				with opener.open(version_req, timeout=2) as resp:
 					return json.loads(resp.read().decode("utf-8"))["version"]
 			except urllib.error.HTTPError as e:
 				if(e.code in (400, 401, 403)):
@@ -361,7 +384,7 @@ class AdaptZap():
 			key_file = self.__write_api_key_file(zap_home)
 			# An argument list, not a shell command, so nothing in the path or
 			# opts is interpreted by a shell
-			zap_cmd = [self.zap_path] + list(self.zap_opts) + ["-configfile", key_file, "-port", str(self.port)]
+			zap_cmd = [self.zap_path] + list(self.zap_opts) + ["-configfile", key_file, "-host", "127.0.0.1", "-port", str(self.port)]
 			try:
 				self.p = subprocess.Popen(zap_cmd, stdout=subprocess.DEVNULL)
 			except OSError as e:
@@ -370,10 +393,12 @@ class AdaptZap():
 
 			# Poll ZAP's API until it answers, instead of sleeping a fixed time:
 			# stop early if the ZAP process exits, and give up after a timeout.
-			version_url = "{}:{}/JSON/core/view/version/?{}".format(self.host, self.port, urllib.parse.urlencode({"apikey": self.api_key}))
+			# The key goes in a header, not the URL, so it isn't in any URL that gets logged or shown
+			version_url = "{}:{}/JSON/core/view/version/".format(self.host, self.port)
+			version_req = urllib.request.Request(version_url, headers={"X-ZAP-API-Key": self.api_key})
 			no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 			start = time.monotonic()
-			version = self.__wait_for_api(version_url, no_proxy, start)
+			version = self.__wait_for_api(version_req, no_proxy, start)
 		except BaseException:
 			# Any failure while starting (including Ctrl-C or an unexpected
 			# reply) stops the ZAP we launched instead of leaving it running.

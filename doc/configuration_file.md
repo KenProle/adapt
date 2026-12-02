@@ -112,6 +112,11 @@ ZAP:
 	active_scan : Turns active scanning on/off (recommended: on)
 
 	api_key : The specified api_key for zap. Default is none. (recommended: none)
+		ZAP listens only on 127.0.0.1 (on a free port ADAPT picks), and ADAPT connects to that address.
+		On Linux, ADAPT checks that the process listening on that port is the ZAP it started before
+		it sends the API key, and refuses to start if another local process holds the port.
+		Where /proc/net/tcp doesn't exist (macOS), or when the ZAP launch command starts ZAP in the
+		background and exits, it can't check and prints a warning instead.
 
 	exclude : Space separated list of all paths that are to be excluded from testing/directory traversal/injection.
 		Each is appended to 'context' and must match the whole URL (it is a regex).
