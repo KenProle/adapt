@@ -56,7 +56,7 @@ class FakeProc:
 	"""A temp-dir /proc with net/tcp, net/tcp6 and per-pid fd listings. Real
 	symlinks need privileges on Windows, so the fd entries are empty files and
 	os.readlink is patched to answer for them."""
-	def __init__(self, tcp=None, tcp6=None, fds=None):
+	def __init__(self, tcp=None, tcp6=None, fds=None, procs=None):
 		self.dir = tempfile.TemporaryDirectory()
 		self.root = self.dir.name
 		self.links = {}
@@ -65,6 +65,10 @@ class FakeProc:
 			self.write("tcp", HEADER + "".join(tcp))
 		if(tcp6 is not None):
 			self.write("tcp6", HEADER + "".join(tcp6))
+		for pid, (ppid, comm) in (procs or {}).items():   # /proc/<pid>/stat
+			os.makedirs(os.path.join(self.root, str(pid)), exist_ok=True)
+			with open(os.path.join(self.root, str(pid), "stat"), "w") as f:
+				f.write("{} ({}) S {} {} 0 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 5000 1000000 100\n".format(pid, comm, ppid, pid))
 		for pid, inodes in (fds or {}).items():
 			fd_dir = os.path.join(self.root, str(pid), "fd")
 			os.makedirs(fd_dir)
@@ -152,6 +156,44 @@ class ListenerStateTest(unittest.TestCase):
 		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={}) as p:
 			self.assertEqual(p.state(), zap_listener.NOT_OURS)
 
+	def test_listener_held_by_a_child_of_our_pid_is_ours(self):
+		procs = {OUR_PID: (1, "zap.sh"), 5000: (OUR_PID, "java"), OTHER_PID: (1, "other")}
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [5], 5000: [1000]}, procs=procs) as p:
+			self.assertEqual(p.state(), zap_listener.OURS)
+
+	def test_listener_held_by_a_grandchild_is_ours(self):
+		procs = {OUR_PID: (1, "zap.sh"), 5000: (OUR_PID, "sh"), 5001: (5000, "java")}
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={5001: [1000]}, procs=procs) as p:
+			self.assertEqual(p.state(), zap_listener.OURS)
+
+	def test_unrelated_listener_is_not_ours_even_when_our_tree_holds_one(self):
+		procs = {OUR_PID: (1, "zap.sh"), 5000: (OUR_PID, "java"), OTHER_PID: (1, "other")}
+		tcp = [row(0, LOOPBACK4, PORT, inode=1000), row(1, ANY4, PORT, inode=2000)]
+		with FakeProc(tcp=tcp, tcp6=[], fds={5000: [1000], OTHER_PID: [2000]}, procs=procs) as p:
+			self.assertEqual(p.state(), zap_listener.NOT_OURS)
+
+	def test_a_process_that_only_has_us_as_a_sibling_is_not_ours(self):
+		procs = {OUR_PID: (1, "zap.sh"), OTHER_PID: (1, "other")}
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=2000)], tcp6=[], fds={OTHER_PID: [2000]}, procs=procs) as p:
+			self.assertEqual(p.state(), zap_listener.NOT_OURS)
+
+	def test_stat_line_with_parentheses_and_spaces_in_the_command_name(self):
+		stat = "5000 (a) (b c) S 4242 5000 0 0 -1 4194560 100 0 0 0 1 1 0 0 20 0 1 0 5000 1000000 100\n"
+		self.assertEqual(zap_listener._parent_pid(stat), 4242)
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={5000: [1000]}, procs={OUR_PID: (1, "zap.sh")}) as p:
+			with open(os.path.join(p.root, "5000", "stat"), "w") as f:
+				f.write(stat)
+			self.assertEqual(p.state(), zap_listener.OURS)
+
+	def test_malformed_stat_lines_are_skipped(self):
+		for stat in ("", "no parens", "1 (x)", "1 (x) S notanumber", "1 (x) S"):
+			self.assertIsNone(zap_listener._parent_pid(stat))
+
+	def test_unreadable_proc_net_tcp_is_unreadable(self):
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			with mock.patch.object(zap_listener, "_listener_inodes", side_effect=PermissionError("denied")):
+				self.assertEqual(p.state(), zap_listener.UNREADABLE)
+
 	def test_no_proc_at_all(self):
 		with tempfile.TemporaryDirectory() as d:
 			self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, os.path.join(d, "nope")), zap_listener.UNAVAILABLE)
@@ -181,8 +223,11 @@ class FakeOpener:
 class FakeProcess:
 	pid = OUR_PID
 
+	def __init__(self, polls=(None,)):
+		self.polls = list(polls)   # successive poll() results; the last one repeats
+
 	def poll(self):
-		return None
+		return self.polls.pop(0) if len(self.polls) > 1 else self.polls[0]
 
 
 @unittest.skipIf(zap_interface is None, "zap_interface not importable")
@@ -230,6 +275,56 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertNotIn("s3cr3t-key", req.full_url)
 		self.assertNotIn("apikey", req.full_url)
 
+	def stderr_text(self, err):
+		return "".join(c.args[0] for c in err.write.call_args_list)
+
+	def test_unreadable_proc_raises_without_any_request(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.UNREADABLE])
+		self.assertEqual(opener.requests, [])
+		self.assertIn("/proc/net/tcp", str(ctx.exception))
+		self.assertNotIn("s3cr3t-key", str(ctx.exception))
+
+	def test_launcher_exited_zero_warns_and_then_sends(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		zap.p = FakeProcess([0])
+		with mock.patch("sys.stderr") as err:
+			version = self.wait(zap, opener, [])   # the check must not be consulted
+		self.assertEqual(version, "2.17.0")
+		self.assertEqual(len(opener.requests), 1)
+		self.assertIn("WARNING", self.stderr_text(err))
+
+	def test_launcher_exiting_between_the_poll_and_the_check_is_not_an_error(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		zap.p = FakeProcess([None, 0])   # running at the loop's poll, exited at the re-poll
+		with mock.patch("sys.stderr") as err:
+			version = self.wait(zap, opener, [zap_listener.NOT_OURS])
+		self.assertEqual(version, "2.17.0")
+		self.assertEqual(len(opener.requests), 1)
+		self.assertIn("WARNING", self.stderr_text(err))
+
+	def test_launcher_failing_between_the_poll_and_the_check_reports_the_exit(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		zap.p = FakeProcess([None, 3])
+		with self.assertRaises(Exception) as ctx:
+			self.wait(zap, opener, [zap_listener.NOT_OURS])
+		self.assertIn("exited during startup", str(ctx.exception))
+		self.assertEqual(opener.requests, [])
+
+	def test_warns_exactly_once_over_several_passes(self):
+		class FlakyOpener(FakeOpener):
+			def open(self, req, timeout=None):
+				self.requests.append(req)
+				if(len(self.requests) == 1):
+					raise zap_interface.urllib.error.URLError("not up yet")
+				return FakeResponse()
+		zap, opener = self.make_zap(), FlakyOpener()
+		with mock.patch("sys.stderr") as err:
+			self.wait(zap, opener, [zap_listener.UNAVAILABLE, AssertionError("checked again")])
+		self.assertEqual(len(opener.requests), 2)
+		self.assertEqual(self.stderr_text(err).count("WARNING"), 1)
+
 	def test_without_proc_it_warns_once_and_sends(self):
 		zap, opener = self.make_zap(), FakeOpener()
 		with mock.patch("sys.stderr") as err:
@@ -260,6 +355,24 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertNotIn("s3cr3t-key", " ".join(cmd))
 		self.assertNotIn("s3cr3t-key", seen[0].full_url)
 		self.assertEqual(seen[0].get_header("X-zap-api-key"), "s3cr3t-key")
+
+	def test_user_host_option_is_dropped_with_a_warning(self):
+		zap = self.make_zap()
+		zap.zap_opts = ["-daemon", "-host", "0.0.0.0", "-config", "x=y"]
+		started = []
+		def popen(cmd, **kw):
+			started.append(cmd)
+			return FakeProcess()
+		with tempfile.TemporaryDirectory() as d, 				mock.patch("sys.stderr") as err, 				mock.patch.object(zap_interface.subprocess, "Popen", popen), 				mock.patch.object(zap, "_AdaptZap__wait_for_api", lambda *a: "2.17.0"), 				mock.patch.object(zap, "_AdaptZap__protect_zap_home", return_value=d):
+			zap.open()
+		cmd = started[0]
+		self.assertEqual(cmd.count("-host"), 1)
+		self.assertEqual(cmd[cmd.index("-host")+1], "127.0.0.1")
+		self.assertNotIn("0.0.0.0", cmd)
+		self.assertIn("-daemon", cmd)
+		self.assertIn("x=y", cmd)
+		self.assertEqual(zap.zap_opts, ["-daemon", "-host", "0.0.0.0", "-config", "x=y"])   # not changed in place
+		self.assertIn("WARNING", self.stderr_text(err))
 
 
 if __name__ == "__main__":

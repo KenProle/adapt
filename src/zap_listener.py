@@ -26,6 +26,7 @@ NO_LISTENER = "no listener"       # nothing listens there yet
 OURS = "ours"                     # at least one listener, all held by the pid
 NOT_OURS = "not ours"             # some listener is held by another process
 UNAVAILABLE = "unavailable"       # no /proc/net/tcp here (e.g. macOS)
+UNREADABLE = "unreadable"         # /proc/net/tcp exists but can't be read: can't tell
 
 # Local addresses in /proc/net/tcp{,6} that accept a connection to 127.0.0.1.
 # Each 32-bit word is printed little-endian, so 127.0.0.1 is 0100007F.
@@ -36,6 +37,8 @@ _TCP6_ADDRESSES = {
 }
 _LISTEN = "0A"
 _MAX_TABLE_BYTES = 4 * 1024 * 1024   # a busy host has thousands of rows, not millions
+_MAX_PROCESSES = 200000              # bound on the /proc entries scanned for descendants
+_MAX_STAT_BYTES = 4096
 
 
 def _listener_inodes(table_path, addresses, port):
@@ -80,23 +83,71 @@ def _socket_inodes_of(pid, proc_root):
 	return inodes
 
 
+def _parent_pid(stat_text):
+	"""The parent pid (field 4) from the text of /proc/<n>/stat, or None. The
+	command name (field 2) is in parentheses and may itself contain spaces and
+	parentheses, so the fields after it start after the LAST ')'."""
+	end = stat_text.rfind(")")
+	if(end < 0):
+		return None
+	fields = stat_text[end+1:].split()
+	# fields[0] is the state (field 3), fields[1] the parent pid (field 4)
+	if(len(fields) < 2 or not (fields[1].isascii() and fields[1].isdigit())):
+		return None
+	return int(fields[1])
+
+
+def _process_tree(pid, proc_root):
+	"""The pid and all its descendants, from the parent pids in /proc/<n>/stat.
+	Entries that vanish or can't be read are skipped."""
+	try:
+		entries = os.listdir(proc_root)
+	except OSError:
+		return {int(pid)}
+	children = {}
+	for name in entries[:_MAX_PROCESSES]:
+		if(not (name.isascii() and name.isdigit())):
+			continue
+		try:
+			with open(os.path.join(proc_root, str(int(name)), "stat"), "r", encoding="ascii", errors="replace") as f:
+				parent = _parent_pid(f.read(_MAX_STAT_BYTES))
+		except OSError:
+			continue
+		if(parent is not None):
+			children.setdefault(parent, []).append(int(name))
+	tree = {int(pid)}
+	todo = [int(pid)]
+	while(todo):
+		for child in children.get(todo.pop(), ()):
+			if(child not in tree):
+				tree.add(child)
+				todo.append(child)
+	return tree
+
+
 def listener_state(port, pid, proc_root="/proc"):
-	"""NO_LISTENER, OURS, NOT_OURS, or UNAVAILABLE where /proc/net/tcp doesn't
-	exist. OURS means there is at least one listener that could receive a
-	connection to 127.0.0.1:<port> and the process <pid> holds all of them."""
-	tables = (("tcp", _TCP4_ADDRESSES), ("tcp6", _TCP6_ADDRESSES))
+	"""NO_LISTENER, OURS, NOT_OURS, UNAVAILABLE where /proc/net/tcp doesn't
+	exist, or UNREADABLE where it exists but can't be read. OURS means there is
+	at least one listener that could receive a connection to 127.0.0.1:<port>
+	and the process <pid> or its descendants hold all of them (ZAP's launcher
+	may start Java as a child)."""
 	if(not os.path.isfile(os.path.join(proc_root, "net", "tcp"))):
 		return UNAVAILABLE
 	listeners = set()
-	for name, addresses in tables:
+	for name, addresses in (("tcp", _TCP4_ADDRESSES), ("tcp6", _TCP6_ADDRESSES)):
 		try:
 			listeners |= _listener_inodes(os.path.join(proc_root, "net", name), addresses, int(port))
-		except OSError:
+		except FileNotFoundError:
 			if(name == "tcp"):
 				return UNAVAILABLE
 			# no IPv6 on this host: no tcp6 listeners either
+		except OSError:
+			return UNREADABLE   # can't tell who listens: don't guess
 	if(not listeners):
 		return NO_LISTENER
-	if(listeners <= _socket_inodes_of(pid, proc_root)):
+	ours = set()
+	for member in _process_tree(pid, proc_root):
+		ours |= _socket_inodes_of(member, proc_root)
+	if(listeners <= ours):
 		return OURS
 	return NOT_OURS

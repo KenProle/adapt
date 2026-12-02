@@ -115,8 +115,11 @@ ZAP:
 		ZAP listens only on 127.0.0.1 (on a free port ADAPT picks), and ADAPT connects to that address.
 		On Linux, ADAPT checks that the process listening on that port is the ZAP it started before
 		it sends the API key, and refuses to start if another local process holds the port.
+		The ZAP process may be a child of the one ADAPT launched; that is accepted. If /proc/net/tcp
+		exists but can't be read, ADAPT stops rather than send the key unchecked.
 		Where /proc/net/tcp doesn't exist (macOS), or when the ZAP launch command starts ZAP in the
 		background and exits, it can't check and prints a warning instead.
+		A '-host' in zap_general.opts is ignored (with a warning): ADAPT always passes -host 127.0.0.1.
 
 	exclude : Space separated list of all paths that are to be excluded from testing/directory traversal/injection.
 		Each is appended to 'context' and must match the whole URL (it is a regex).

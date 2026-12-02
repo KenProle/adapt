@@ -301,6 +301,13 @@ class AdaptZap():
 				if(state == zap_listener.UNAVAILABLE):
 					check_owner = False
 					self.__warn_no_owner_check("this system has no /proc/net/tcp")
+				elif(state == zap_listener.UNREADABLE):
+					raise Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp can't be read, "
+						"so it won't send ZAP's API key.".format(self.port))
+				elif(state == zap_listener.NOT_OURS and self.p.poll() is not None):
+					# The launcher exited since the poll above (it may have started ZAP in
+					# the background), so its pid isn't ZAP's: handle that at the top of the loop
+					continue
 				elif(state == zap_listener.NOT_OURS):
 					raise Exception("Another local process is listening on port {} (127.0.0.1), not the ZAP that ADAPT started. "
 						"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
@@ -376,6 +383,22 @@ class AdaptZap():
 				"(not e.g. /mnt/c in WSL).".format(zap_home, st.st_uid, stat.S_IMODE(st.st_mode)))
 		return zap_home
 
+	def __without_host_option(self, opts):
+		# ADAPT binds ZAP to 127.0.0.1 and connects there: a -host in the opts would
+		# move ZAP (and the API key) elsewhere, so drop it, with its value
+		if("-host" not in opts):
+			return opts
+		print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
+		kept = []
+		i = 0
+		while(i < len(opts)):
+			if(opts[i] == "-host"):
+				i += 2
+			else:
+				kept.append(opts[i])
+				i += 1
+		return kept
+
 	def open(self):
 		self.printer.aprint("open zap daemon "+str(self.zap_path))
 		zap_home = self.__protect_zap_home()
@@ -384,7 +407,8 @@ class AdaptZap():
 			key_file = self.__write_api_key_file(zap_home)
 			# An argument list, not a shell command, so nothing in the path or
 			# opts is interpreted by a shell
-			zap_cmd = [self.zap_path] + list(self.zap_opts) + ["-configfile", key_file, "-host", "127.0.0.1", "-port", str(self.port)]
+			opts = self.__without_host_option(list(self.zap_opts))
+			zap_cmd = [self.zap_path] + opts + ["-configfile", key_file, "-host", "127.0.0.1", "-port", str(self.port)]
 			try:
 				self.p = subprocess.Popen(zap_cmd, stdout=subprocess.DEVNULL)
 			except OSError as e:
