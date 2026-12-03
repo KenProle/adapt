@@ -125,6 +125,7 @@ ZAP:
 		Only where /proc/net/tcp doesn't exist (macOS) can ADAPT not check; it prints a warning and
 		then also accepts a launch command that starts ZAP in the background and exits.
 		A '-host' in zap_general.opts is ignored (with a warning): ADAPT always passes -host 127.0.0.1.
+		So is a '-config' that sets ZAP's main proxy address (network.localServers.mainProxy.address or proxy.ip).
 
 	exclude : Space separated list of all paths that are to be excluded from testing/directory traversal/injection.
 		Each is appended to 'context' and must match the whole URL (it is a regex).

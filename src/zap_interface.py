@@ -290,7 +290,7 @@ class AdaptZap():
 		key: UNREADABLE, NOT_OURS, or (NO_LISTENER/UNAVAILABLE after something
 		accepted a connection) a listener the check can't see."""
 		if(state == zap_listener.UNREADABLE):
-			return Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp can't be read, "
+			return Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp or /proc/net/tcp6 can't be read, or has a line too long to be a real table row, "
 				"so it won't send ZAP's API key.".format(self.port))
 		if(state == zap_listener.NOT_OURS):
 			# Say why if the launcher has exited since the loop's poll
@@ -418,20 +418,30 @@ class AdaptZap():
 				"(not e.g. /mnt/c in WSL).".format(zap_home, st.st_uid, stat.S_IMODE(st.st_mode)))
 		return zap_home
 
+	# ZAP config keys that set the address of its main proxy (its API listens there
+	# too). Matched exactly and case-sensitively, as ZAP does.
+	ZAP_ADDRESS_KEYS = ("network.localServers.mainProxy.address", "proxy.ip")
+
 	def __without_host_option(self, opts):
-		# ADAPT binds ZAP to 127.0.0.1 and connects there: a -host in the opts would
-		# move ZAP (and the API key) elsewhere, so drop it, with its value
-		if("-host" not in opts):
-			return opts
-		print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
+		# ADAPT binds ZAP to 127.0.0.1 and connects there: a -host, or a -config that
+		# sets the main proxy address, in the opts would move ZAP (and the API key)
+		# elsewhere, so drop it, with its value. Only the option names and the config
+		# key are printed, never other values.
 		kept = []
 		i = 0
 		while(i < len(opts)):
 			if(opts[i] == "-host"):
+				print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
 				i += 2
-			else:
-				kept.append(opts[i])
-				i += 1
+				continue
+			if(opts[i] == "-config" and i+1 < len(opts)):
+				key = str(opts[i+1]).partition("=")[0]
+				if(key in self.ZAP_ADDRESS_KEYS):
+					print("ADAPT: WARNING: ignoring -config {} in zap_general.opts: ADAPT binds ZAP to 127.0.0.1".format(key), file=sys.stderr)
+					i += 2
+					continue
+			kept.append(opts[i])
+			i += 1
 		return kept
 
 	def open(self):

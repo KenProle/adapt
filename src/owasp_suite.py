@@ -180,7 +180,7 @@ class owasp_suite():
 		w = wig(
 			url=self.stripped_target,
 			run_all=True,
-			proxy="localhost:"+self.zap.port )
+			proxy="127.0.0.1:"+self.zap.port )
 		# see github.com/jkyc/wig/blob/master/wig/wig.py#L284 for options
 		# since the normal output format is slightly arcane, it may make more sense
 		# to dump to a json file and re-import

@@ -21,6 +21,7 @@
 # the ZAP process we launched.
 
 import os
+import sys
 
 NO_LISTENER = "no listener"       # nothing listens there yet
 OURS = "ours"                     # at least one listener, all held by the pid
@@ -28,46 +29,71 @@ NOT_OURS = "not ours"             # some listener is held by another process
 UNAVAILABLE = "unavailable"       # no /proc/net/tcp here (e.g. macOS)
 UNREADABLE = "unreadable"         # /proc/net/tcp exists but can't be read: can't tell
 
+def proc_address(packed, byteorder=sys.byteorder):
+	"""How /proc/net/tcp{,6} prints an address: each 32-bit word of the packed
+	(network order) address as one hex number in the host's byte order, so
+	127.0.0.1 is 0100007F on a little-endian host and 7F000001 on a big-endian one."""
+	return "".join(int.from_bytes(packed[i:i+4], "big").to_bytes(4, byteorder).hex().upper() for i in range(0, len(packed), 4))
+
+
+_V4_MAPPED = bytes(10) + bytes([255, 255])
 # Local addresses in /proc/net/tcp{,6} that accept a connection to 127.0.0.1.
-# Each 32-bit word is printed little-endian, so 127.0.0.1 is 0100007F.
-_TCP4_ADDRESSES = {"0100007F", "00000000"}
+_TCP4_ADDRESSES = {proc_address(bytes([127, 0, 0, 1])), proc_address(bytes(4))}
 # /proc/net/tcp6 doesn't show IPV6_V6ONLY, so a listener on [::] that only takes
 # IPv6 connections is counted too: conservative, it can only cause a refusal.
 _TCP6_ADDRESSES = {
-	"00000000" * 4,                                # ::
-	"0000000000000000" + "FFFF0000" + "0100007F",  # ::ffff:127.0.0.1
-	"0000000000000000" + "FFFF0000" + "00000000",  # ::ffff:0.0.0.0 (an IPv4 wildcard seen on a v6 socket)
+	proc_address(bytes(16)),                                # ::
+	proc_address(_V4_MAPPED + bytes([127, 0, 0, 1])),       # ::ffff:127.0.0.1
+	proc_address(_V4_MAPPED + bytes(4)),                    # ::ffff:0.0.0.0 (an IPv4 wildcard seen on a v6 socket)
 }
 _LISTEN = "0A"
-_MAX_TABLE_BYTES = 4 * 1024 * 1024   # a busy host has thousands of rows, not millions
+_MAX_LINE_BYTES = 1024               # a real row is about 150; a longer line is junk
 _MAX_PROCESSES = 200000              # bound on the /proc entries scanned for descendants
 _MAX_STAT_BYTES = 4096
+
+
+def _parse_listener(line, addresses, port):
+	"""The socket inode of one table row if it is a LISTEN row at <port> on one of
+	<addresses>, else None. Anything malformed gives None."""
+	fields = line.split()
+	if(len(fields) < 10 or fields[3] != _LISTEN):
+		return None
+	address, sep, hex_port = fields[1].upper().partition(":")
+	if(not sep or address not in addresses):
+		return None
+	try:
+		if(int(hex_port, 16) != port):
+			return None
+	except ValueError:
+		return None
+	if(fields[9].isascii() and fields[9].isdigit()):
+		return fields[9]
+	return None
 
 
 def _listener_inodes(table_path, addresses, port):
 	"""Socket inodes of the LISTEN rows of one /proc/net table that accept
 	connections to 127.0.0.1:<port>. Malformed rows are skipped. Raises OSError
-	if the table can't be read."""
+	if the table can't be read, or has a line that doesn't end within
+	_MAX_LINE_BYTES (the kernel never writes one, and skipping it could hide a row)."""
 	inodes = set()
+	newline = chr(10)
 	with open(table_path, "r", encoding="ascii", errors="replace") as table:
-		text = table.read(_MAX_TABLE_BYTES + 1)
-	if(len(text) > _MAX_TABLE_BYTES):
-		# a partial table could hide a listener: treat it as unreadable
-		raise OSError("{} is longer than {} bytes".format(table_path, _MAX_TABLE_BYTES))
-	for line in text.splitlines()[1:]:   # the first line is the header
-		fields = line.split()
-		if(len(fields) < 10 or fields[3] != _LISTEN):
-			continue
-		address, sep, hex_port = fields[1].upper().partition(":")
-		if(not sep or address not in addresses):
-			continue
-		try:
-			if(int(hex_port, 16) != port):
-				continue
-		except ValueError:
-			continue
-		if(fields[9].isascii() and fields[9].isdigit()):
-			inodes.add(fields[9])
+		first = True
+		while(True):
+			# One line at a time: a table with many sockets in other states, or one
+			# huge line, costs no memory
+			line = table.readline(_MAX_LINE_BYTES)
+			if(line == ""):
+				break
+			if(len(line) >= _MAX_LINE_BYTES and not line.endswith(newline)):
+				raise OSError("{} has a line longer than {} bytes".format(table_path, _MAX_LINE_BYTES))
+			if(first):
+				first = False   # the header
+			else:
+				inode = _parse_listener(line, addresses, port)
+				if(inode is not None):
+					inodes.add(inode)
 	return inodes
 
 

@@ -124,14 +124,43 @@ class ListenerStateTest(unittest.TestCase):
 		with FakeProc(tcp=[], tcp6=[row(0, MAPPED_ANY6, PORT, inode=2000)], fds={OUR_PID: [1], OTHER_PID: [2000]}) as p:
 			self.assertEqual(p.state(), zap_listener.NOT_OURS)
 
-	def test_a_table_longer_than_the_cap_is_unreadable(self):
-		tcp = [row(0, LOOPBACK4, PORT+1, inode=3000)] * 3 + [row(1, LOOPBACK4, PORT, inode=1000)]
-		with FakeProc(tcp=tcp, tcp6=[], fds={OUR_PID: [1000]}) as p:
-			size = os.path.getsize(os.path.join(p.root, "net", "tcp"))
-			with mock.patch.object(zap_listener, "_MAX_TABLE_BYTES", size - 10):
+	def test_a_big_table_of_other_sockets_still_parses(self):
+		busy = [row(i, LOOPBACK4, 40000 + i % 1000, state="01" if i % 2 else "06", inode=5000 + i) for i in range(50000)]
+		with FakeProc(tcp=busy + [row(99999, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			self.assertGreater(os.path.getsize(os.path.join(p.root, "net", "tcp")), 4 * 1024 * 1024)
+			self.assertEqual(p.state(), zap_listener.OURS)
+		with FakeProc(tcp=busy, tcp6=[], fds={OUR_PID: [1000]}) as p:
+			self.assertEqual(p.state(), zap_listener.NO_LISTENER)
+
+	def test_an_over_long_line_is_unreadable(self):
+		for length in (zap_listener._MAX_LINE_BYTES + 7, zap_listener._MAX_LINE_BYTES * 5):
+			huge = "x" * length + chr(10)
+			with FakeProc(tcp=[huge, row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [1000]}) as p:
 				self.assertEqual(p.state(), zap_listener.UNREADABLE)
-			with mock.patch.object(zap_listener, "_MAX_TABLE_BYTES", size):   # exactly the cap is complete
-				self.assertEqual(p.state(), zap_listener.OURS)
+		# also as the last line, with no newline
+		with FakeProc(tcp=["x" * (zap_listener._MAX_LINE_BYTES * 2)], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			self.assertEqual(p.state(), zap_listener.UNREADABLE)
+
+	def test_a_last_row_without_a_trailing_newline_still_parses(self):
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000).rstrip(chr(10))], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			self.assertEqual(p.state(), zap_listener.OURS)
+
+	def test_a_read_error_part_way_through_is_unreadable(self):
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			with mock.patch.object(zap_listener, "_parse_listener", side_effect=OSError("I/O error")):
+				self.assertEqual(p.state(), zap_listener.UNREADABLE)
+
+	def test_proc_addresses_in_both_byte_orders(self):
+		loopback = bytes([127, 0, 0, 1])
+		mapped = bytes(10) + bytes([255, 255])
+		self.assertEqual(zap_listener.proc_address(loopback, "little"), "0100007F")
+		self.assertEqual(zap_listener.proc_address(loopback, "big"), "7F000001")
+		self.assertEqual(zap_listener.proc_address(bytes(4), "little"), "00000000")
+		self.assertEqual(zap_listener.proc_address(mapped + loopback, "little"), "0000000000000000FFFF00000100007F")
+		self.assertEqual(zap_listener.proc_address(mapped + loopback, "big"), "00000000000000000000FFFF7F000001")
+		self.assertEqual(zap_listener.proc_address(mapped + bytes(4), "little"), "0000000000000000FFFF000000000000")
+		self.assertEqual(zap_listener.proc_address(bytes(16), "little"), "0" * 32)
+		self.assertEqual(zap_listener.proc_address(loopback), zap_listener.proc_address(loopback, sys.byteorder))
 
 	def test_ours_on_several_addresses(self):
 		with FakeProc(tcp=[row(0, ANY4, PORT, inode=1000)], tcp6=[row(0, ANY6, PORT, inode=1001)],
@@ -349,7 +378,10 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 				"adapt_general": {"verbose": False, "target_name": "http://t", "context_name": "http://t", "auth_module": "no_such_module.py", "username": "u", "password": "p"},
 				"zap_general": {"host": host, "port": "8090", "api_key": "k", "path": "zap.sh", "opts": [], "close_on_finish": False, "excluded": []},
 			}
-			with mock.patch("sys.stderr") as err, 					mock.patch.object(zap_interface.AdaptZap, "open", return_value=True), 					mock.patch.object(zap_interface.AdaptZap, "connect", return_value=True), 					mock.patch.object(zap_interface.AdaptZap, "_AdaptZap__setup_context", return_value=1):
+			with mock.patch("sys.stderr") as err, \
+					mock.patch.object(zap_interface.AdaptZap, "open", return_value=True), \
+					mock.patch.object(zap_interface.AdaptZap, "connect", return_value=True), \
+					mock.patch.object(zap_interface.AdaptZap, "_AdaptZap__setup_context", return_value=1):
 				zap = zap_interface.AdaptZap(args)
 			self.assertEqual(zap.host, "http://127.0.0.1")
 			self.assertEqual(self.stderr_text(err).count("WARNING"), 1 if warns else 0)
@@ -473,6 +505,53 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertIn("x=y", cmd)
 		self.assertEqual(zap.zap_opts, ["-daemon", "-host", "0.0.0.0", "-config", "x=y"])   # not changed in place
 		self.assertIn("WARNING", self.stderr_text(err))
+
+
+	def open_with_opts(self, opts):
+		zap = self.make_zap()
+		zap.zap_opts = opts
+		started = []
+		def popen(cmd, **kw):
+			started.append(cmd)
+			return FakeProcess()
+		with tempfile.TemporaryDirectory() as d, \
+				mock.patch("sys.stderr") as err, \
+				mock.patch.object(zap_interface.subprocess, "Popen", popen), \
+				mock.patch.object(zap, "_AdaptZap__wait_for_api", lambda *a: "2.17.0"), \
+				mock.patch.object(zap, "_AdaptZap__protect_zap_home", return_value=d):
+			zap.open()
+		return started[0], self.stderr_text(err)
+
+	def test_config_options_that_set_the_proxy_address_are_dropped(self):
+		opts = ["-daemon", "-config", "network.localServers.mainProxy.address=0.0.0.0", "-config", "proxy.ip=10.1.2.3",
+			"-config", "api.disablekey=false", "-config", "dirs=/x"]
+		cmd, err = self.open_with_opts(opts)
+		self.assertNotIn("0.0.0.0", cmd)
+		self.assertNotIn("10.1.2.3", cmd)
+		self.assertNotIn("network.localServers.mainProxy.address=0.0.0.0", cmd)
+		self.assertEqual(cmd.count("-host"), 1)
+		self.assertIn("api.disablekey=false", cmd)
+		self.assertIn("dirs=/x", cmd)
+		self.assertIn("-daemon", cmd)
+		self.assertIn("network.localServers.mainProxy.address", err)
+		self.assertIn("proxy.ip", err)
+		self.assertNotIn("10.1.2.3", err)
+		self.assertNotIn("0.0.0.0", err)
+
+	def test_other_config_keys_and_case_variants_are_kept(self):
+		opts = ["-config", "proxy.ipx=1", "-config", "Proxy.IP=1", "-config", "network.localServers.mainProxy.port=1"]
+		cmd, err = self.open_with_opts(opts)
+		self.assertEqual(cmd.count("-config"), 3)   # the ones ADAPT adds are "-configfile"
+		for value in ("proxy.ipx=1", "Proxy.IP=1", "network.localServers.mainProxy.port=1"):
+			self.assertIn(value, cmd)
+		self.assertNotIn("WARNING", err)
+
+	def test_a_trailing_config_or_host_with_no_value_does_not_crash(self):
+		cmd, err = self.open_with_opts(["-daemon", "-config"])
+		self.assertIn("-daemon", cmd)
+		cmd, err = self.open_with_opts(["-daemon", "-host"])
+		self.assertEqual(cmd.count("-host"), 1)
+		self.assertEqual(cmd[cmd.index("-host")+1], "127.0.0.1")
 
 
 if __name__ == "__main__":
