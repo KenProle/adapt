@@ -26,8 +26,8 @@ import sys
 NO_LISTENER = "no listener"       # nothing listens there yet
 OURS = "ours"                     # at least one listener, all held by the pid
 NOT_OURS = "not ours"             # some listener is held by another process
-UNAVAILABLE = "unavailable"       # no /proc/net/tcp here (e.g. macOS)
-UNREADABLE = "unreadable"         # /proc/net/tcp exists but can't be read: can't tell
+UNAVAILABLE = "unavailable"       # not Linux (e.g. macOS): there is no /proc to check
+UNREADABLE = "unreadable"         # on Linux, /proc/net/tcp is missing or can't be read: can't tell
 
 def proc_address(packed, byteorder=sys.byteorder):
 	"""How /proc/net/tcp{,6} prints an address: each 32-bit word of the packed
@@ -48,7 +48,6 @@ _TCP6_ADDRESSES = {
 }
 _LISTEN = "0A"
 _MAX_LINE_BYTES = 1024               # a real row is about 150; a longer line is junk
-_MAX_PROCESSES = 200000              # bound on the /proc entries scanned for descendants
 _MAX_STAT_BYTES = 4096
 
 
@@ -137,7 +136,7 @@ def _process_tree(pid, proc_root):
 	except OSError:
 		return {int(pid)}
 	children = {}
-	for name in entries[:_MAX_PROCESSES]:
+	for name in entries:
 		if(not (name.isascii() and name.isdigit())):
 			continue
 		try:
@@ -157,21 +156,26 @@ def _process_tree(pid, proc_root):
 	return tree
 
 
-def listener_state(port, pid, proc_root="/proc"):
-	"""NO_LISTENER, OURS, NOT_OURS, UNAVAILABLE where /proc/net/tcp doesn't
-	exist, or UNREADABLE where it exists but can't be read. OURS means there is
+def listener_state(port, pid, proc_root="/proc", platform=sys.platform):
+	"""NO_LISTENER, OURS, NOT_OURS, UNAVAILABLE on a system that isn't Linux
+	(decided before /proc is touched), or UNREADABLE on Linux when
+	/proc/net/tcp is missing or can't be read. OURS means there is
 	at least one listener that could receive a connection to 127.0.0.1:<port>
 	and the process <pid> or its descendants hold all of them (ZAP's launcher
 	may start Java as a child)."""
-	if(not os.path.isfile(os.path.join(proc_root, "net", "tcp"))):
+	if(not platform.startswith("linux")):
 		return UNAVAILABLE
+	try:
+		os.stat(os.path.join(proc_root, "net", "tcp"))
+	except OSError:
+		return UNREADABLE   # on Linux it must be there: don't guess
 	listeners = set()
 	for name, addresses in (("tcp", _TCP4_ADDRESSES), ("tcp6", _TCP6_ADDRESSES)):
 		try:
 			listeners |= _listener_inodes(os.path.join(proc_root, "net", name), addresses, int(port))
 		except FileNotFoundError:
 			if(name == "tcp"):
-				return UNAVAILABLE
+				return UNREADABLE
 			# no IPv6 on this host: no tcp6 listeners either
 		except OSError:
 			return UNREADABLE   # can't tell who listens: don't guess

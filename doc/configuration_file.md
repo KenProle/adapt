@@ -112,18 +112,21 @@ ZAP:
 	active_scan : Turns active scanning on/off (recommended: on)
 
 	api_key : The specified api_key for zap. Default is none. (recommended: none)
-		ZAP listens only on 127.0.0.1 (on a free port ADAPT picks), and ADAPT connects to that address.
+		ADAPT starts ZAP with -host 127.0.0.1 on a free port it picks, and connects to that address.
+		It drops a '-host' and the two main-proxy address '-config' keys (below) from zap_general.opts.
+		Other ZAP options that add listeners (a '-configfile', extra network.localServers.servers entries)
+		are the operator's responsibility; ADAPT doesn't stop them.
 		On Linux, ADAPT checks that the process listening on that port is the ZAP it started before
 		it sends the API key, and refuses to start if another local process holds the port.
-		The ZAP process may be a child of the one ADAPT launched; that is accepted. If /proc/net/tcp
-		exists but can't be read, ADAPT stops rather than send the key unchecked.
+		The ZAP process may be a child of the one ADAPT launched; that is accepted. On Linux ADAPT always
+		checks: if /proc/net/tcp is missing or can't be read, ADAPT stops rather than send the key unchecked.
 		On Linux, zap_general.path must keep ZAP in the foreground (zap.sh does: it execs Java, or runs
 		it as a child). ADAPT stops with an error, and sends no key, if the launch command exits before
 		ZAP is listening (ZAP does that when its port is taken), or if something accepts connections on
 		the port that ADAPT's check can't see (for example where /proc/net/tcp doesn't list sockets).
 		So don't hand ZAP to the background, a container or a port forwarder.
-		Only where /proc/net/tcp doesn't exist (macOS) can ADAPT not check; it prints a warning and
-		then also accepts a launch command that starts ZAP in the background and exits.
+		Only on other systems (macOS) can ADAPT not check; there it prints a warning and carries on, and
+		also accepts a launch command that starts ZAP in the background and exits.
 		A '-host' in zap_general.opts is ignored (with a warning): ADAPT always passes -host 127.0.0.1.
 		So is a '-config' that sets ZAP's main proxy address (network.localServers.mainProxy.address or proxy.ip).
 

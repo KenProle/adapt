@@ -88,7 +88,7 @@ class FakeProc:
 	def state(self, port=PORT, pid=OUR_PID):
 		real = os.readlink
 		with mock.patch("os.readlink", side_effect=lambda p: self.links[p] if p in self.links else real(p)):
-			return zap_listener.listener_state(port, pid, self.root)
+			return zap_listener.listener_state(port, pid, self.root, platform="linux")
 
 	def __enter__(self):
 		return self
@@ -239,8 +239,15 @@ class ListenerStateTest(unittest.TestCase):
 
 	def test_no_proc_at_all(self):
 		with tempfile.TemporaryDirectory() as d:
-			self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, os.path.join(d, "nope")), zap_listener.UNAVAILABLE)
-			self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, d), zap_listener.UNAVAILABLE)
+			for root in (os.path.join(d, "nope"), d):
+				self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, root, platform="linux"), zap_listener.UNREADABLE)
+				self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, root, platform="linux2"), zap_listener.UNREADABLE)
+				self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, root, platform="darwin"), zap_listener.UNAVAILABLE)
+
+	def test_not_linux_is_unavailable_without_touching_proc(self):
+		with FakeProc(tcp=[row(0, LOOPBACK4, PORT, inode=1000)], tcp6=[], fds={OUR_PID: [1000]}) as p:
+			self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, p.root, platform="darwin"), zap_listener.UNAVAILABLE)
+			self.assertEqual(zap_listener.listener_state(PORT, OUR_PID, p.root, platform="win32"), zap_listener.UNAVAILABLE)
 
 
 class FakeResponse:
@@ -552,6 +559,18 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		cmd, err = self.open_with_opts(["-daemon", "-host"])
 		self.assertEqual(cmd.count("-host"), 1)
 		self.assertEqual(cmd[cmd.index("-host")+1], "127.0.0.1")
+
+
+	def test_an_option_is_not_swallowed_as_the_value_of_host_or_config(self):
+		cmd, err = self.open_with_opts(["-host", "-daemon"])
+		self.assertIn("-daemon", cmd)
+		self.assertEqual(cmd.count("-host"), 1)
+		self.assertEqual(cmd[cmd.index("-host")+1], "127.0.0.1")
+		self.assertIn("WARNING", err)
+		cmd, err = self.open_with_opts(["-config", "-daemon"])
+		self.assertIn("-daemon", cmd)
+		self.assertEqual(cmd[cmd.index("-config")+1], "-daemon")
+		self.assertNotIn("WARNING", err)
 
 
 if __name__ == "__main__":

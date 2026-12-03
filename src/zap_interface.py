@@ -324,13 +324,13 @@ class AdaptZap():
 				state = zap_listener.listener_state(self.port, self.p.pid)
 				if(state == zap_listener.UNAVAILABLE):
 					check_owner = False
-					self.__warn_no_owner_check("this system has no /proc/net/tcp")
+					self.__warn_no_owner_check("this system is not Linux, so there is no /proc/net/tcp to check")
 			if(exit_code is not None and not launcher_exited):
 				if(exit_code != 0):
 					raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
 				if(check_owner):
 					raise self.__launcher_exited_error()
-				# Only where the owner can't be checked (no /proc/net/tcp): a launcher that
+				# Only where the owner can't be checked (not Linux, e.g. macOS): a launcher that
 				# starts ZAP in the background and exits 0, so keep polling the API
 				launcher_exited = True
 				msg = "the ZAP launch command exited (code 0); assuming it started ZAP in the background. ADAPT can't stop that ZAP process itself."
@@ -430,11 +430,13 @@ class AdaptZap():
 		kept = []
 		i = 0
 		while(i < len(opts)):
+			# The next token is the option's value only if it isn't another option
+			has_value = i+1 < len(opts) and not str(opts[i+1]).startswith("-")
 			if(opts[i] == "-host"):
 				print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
-				i += 2
+				i += 2 if has_value else 1
 				continue
-			if(opts[i] == "-config" and i+1 < len(opts)):
+			if(opts[i] == "-config" and has_value):
 				key = str(opts[i+1]).partition("=")[0]
 				if(key in self.ZAP_ADDRESS_KEYS):
 					print("ADAPT: WARNING: ignoring -config {} in zap_general.opts: ADAPT binds ZAP to 127.0.0.1".format(key), file=sys.stderr)
