@@ -553,9 +553,13 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 			self.assertIn(value, cmd)
 		self.assertNotIn("WARNING", err)
 
-	def test_a_trailing_config_or_host_with_no_value_does_not_crash(self):
+	def test_a_trailing_config_or_host_with_no_value_is_dropped(self):
 		cmd, err = self.open_with_opts(["-daemon", "-config"])
 		self.assertIn("-daemon", cmd)
+		self.assertNotIn("-config", cmd)
+		self.assertIn("WARNING", err)
+		# ADAPT's own -configfile still gets its key file, not a user's -config
+		self.assertTrue(cmd[cmd.index("-configfile")+1].endswith(".properties"))
 		cmd, err = self.open_with_opts(["-daemon", "-host"])
 		self.assertEqual(cmd.count("-host"), 1)
 		self.assertEqual(cmd[cmd.index("-host")+1], "127.0.0.1")
@@ -569,8 +573,23 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertIn("WARNING", err)
 		cmd, err = self.open_with_opts(["-config", "-daemon"])
 		self.assertIn("-daemon", cmd)
-		self.assertEqual(cmd[cmd.index("-config")+1], "-daemon")
-		self.assertNotIn("WARNING", err)
+		self.assertNotIn("-config", cmd)   # a -config with no value is dropped; -daemon stays
+		self.assertIn("WARNING", err)
+		self.assertTrue(cmd[cmd.index("-configfile")+1].endswith(".properties"))
+
+	def test_option_names_are_matched_ignoring_case(self):
+		opts = ["-HOST", "0.0.0.0", "-Config", "network.localServers.mainProxy.address=0.0.0.0", "-CONFIG", "proxy.ip=10.1.2.3",
+			"-Config", "Proxy.IP=1", "-Daemon"]
+		cmd, err = self.open_with_opts(opts)
+		self.assertNotIn("0.0.0.0", cmd)
+		self.assertNotIn("-HOST", cmd)
+		self.assertNotIn("-Config", cmd[:cmd.index("Proxy.IP=1")-1])
+		self.assertIn("Proxy.IP=1", cmd)   # a key with different case is a different key
+		self.assertIn("-Daemon", cmd)
+		self.assertEqual(cmd.count("-host"), 1)
+		self.assertNotIn("0.0.0.0", err)
+		self.assertNotIn("10.1.2.3", err)
+		self.assertGreaterEqual(err.count("WARNING"), 3)
 
 
 if __name__ == "__main__":

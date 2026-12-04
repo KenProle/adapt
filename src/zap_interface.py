@@ -419,24 +419,31 @@ class AdaptZap():
 		return zap_home
 
 	# ZAP config keys that set the address of its main proxy (its API listens there
-	# too). Matched exactly and case-sensitively, as ZAP does.
+	# too). Matched exactly and case-sensitively (ZAP 2.17 matches the option names, -host and
+	# -config, case-insensitively, but the keys case-sensitively).
 	ZAP_ADDRESS_KEYS = ("network.localServers.mainProxy.address", "proxy.ip")
 
 	def __without_host_option(self, opts):
 		# ADAPT binds ZAP to 127.0.0.1 and connects there: a -host, or a -config that
 		# sets the main proxy address, in the opts would move ZAP (and the API key)
-		# elsewhere, so drop it, with its value. Only the option names and the config
-		# key are printed, never other values.
+		# elsewhere, so drop it, with its value. A -config with no value is dropped too,
+		# or ADAPT's own -configfile would become its value. Only the option names and
+		# the config key are printed, never other values.
 		kept = []
 		i = 0
 		while(i < len(opts)):
 			# The next token is the option's value only if it isn't another option
 			has_value = i+1 < len(opts) and not str(opts[i+1]).startswith("-")
-			if(opts[i] == "-host"):
+			name = str(opts[i]).lower()   # ZAP compares option names ignoring case
+			if(name == "-host"):
 				print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
 				i += 2 if has_value else 1
 				continue
-			if(opts[i] == "-config" and has_value):
+			if(name == "-config" and not has_value):
+				print("ADAPT: WARNING: ignoring -config with no value in zap_general.opts", file=sys.stderr)
+				i += 1
+				continue
+			if(name == "-config"):
 				key = str(opts[i+1]).partition("=")[0]
 				if(key in self.ZAP_ADDRESS_KEYS):
 					print("ADAPT: WARNING: ignoring -config {} in zap_general.opts: ADAPT binds ZAP to 127.0.0.1".format(key), file=sys.stderr)

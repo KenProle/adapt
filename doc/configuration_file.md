@@ -113,8 +113,10 @@ ZAP:
 
 	api_key : The specified api_key for zap. Default is none. (recommended: none)
 		ADAPT starts ZAP with -host 127.0.0.1 on a free port it picks, and connects to that address.
-		It drops a '-host' and the two main-proxy address '-config' keys (below) from zap_general.opts.
-		Other ZAP options that add listeners (a '-configfile', extra network.localServers.servers entries)
+		It drops these from zap_general.opts, with a warning: a '-host', a '-config' that sets
+		network.localServers.mainProxy.address or proxy.ip, and a '-config' with no value (it would
+		take ADAPT's own '-configfile' as its value). Option names are matched case-insensitively,
+		as ZAP does; the config keys exactly. Other ZAP options that add listeners (a '-configfile', extra network.localServers.servers entries)
 		are the operator's responsibility; ADAPT doesn't stop them.
 		On Linux, ADAPT checks that the process listening on that port is the ZAP it started before
 		it sends the API key, and refuses to start if another local process holds the port.
@@ -127,8 +129,9 @@ ZAP:
 		So don't hand ZAP to the background, a container or a port forwarder.
 		Only on other systems (macOS) can ADAPT not check; there it prints a warning and carries on, and
 		also accepts a launch command that starts ZAP in the background and exits.
-		A '-host' in zap_general.opts is ignored (with a warning): ADAPT always passes -host 127.0.0.1.
-		So is a '-config' that sets ZAP's main proxy address (network.localServers.mainProxy.address or proxy.ip).
+		Under WSL2 mirrored networking, a Windows program that happens to use ZAP's port is reachable from
+		Linux but not visible in /proc, so ADAPT stops with the "can't see who is listening" error. Close
+		that program or run ADAPT again (it picks a new port each run).
 
 	exclude : Space separated list of all paths that are to be excluded from testing/directory traversal/injection.
 		Each is appended to 'context' and must match the whole URL (it is a regex).
