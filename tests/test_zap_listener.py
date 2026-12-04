@@ -270,6 +270,25 @@ class FakeOpener:
 		return FakeResponse()
 
 
+class FakeSocket:
+	"""What socket.create_connection returns: a connection to a listener, or
+	(self_connected) a socket that connected to itself."""
+	def __init__(self, self_connected=False):
+		self.self_connected = self_connected
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *exc):
+		return False
+
+	def getsockname(self):
+		return ("127.0.0.1", 8090 if self.self_connected else 54321)
+
+	def getpeername(self):
+		return ("127.0.0.1", 8090)
+
+
 class FakeProcess:
 	pid = OUR_PID
 
@@ -295,7 +314,7 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		"""accepts: whether a plain TCP connect to the port succeeds"""
 		req = zap_interface.urllib.request.Request("http://127.0.0.1:8090/JSON/core/view/version/", headers={"X-ZAP-API-Key": zap.api_key})
 		if(accepts):
-			self.connects = mock.MagicMock()
+			self.connects = mock.MagicMock(return_value=accepts if isinstance(accepts, FakeSocket) else FakeSocket())
 		else:
 			self.connects = mock.MagicMock(side_effect=ConnectionRefusedError("refused"))
 		with mock.patch.object(zap_interface.zap_listener, "listener_state", side_effect=states), \
@@ -380,7 +399,9 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		self.assertIn("can't see who", self.refused_after_connect(zap_listener.NO_LISTENER))
 
 	def test_init_pins_the_host_and_warns_about_a_different_one(self):
-		for host, warns in (("http://localhost", True), ("http://127.0.0.1", False)):
+		for host, warns in (("http://localhost", True), ("http://127.0.0.1", False), ("http://127.0.0.1/", False),
+				("HTTP://127.0.0.1", False), ("http://127.0.0.1:8080", True), ("https://127.0.0.1", True),
+				("http://[::1]", True), ("http://127.0.0.1:bad", True), (None, True)):
 			args = {
 				"adapt_general": {"verbose": False, "target_name": "http://t", "context_name": "http://t", "auth_module": "no_such_module.py", "username": "u", "password": "p"},
 				"zap_general": {"host": host, "port": "8090", "api_key": "k", "path": "zap.sh", "opts": [], "close_on_finish": False, "excluded": []},
@@ -431,6 +452,23 @@ class ZapInterfaceOwnershipTest(unittest.TestCase):
 		version = self.wait(zap, opener, [zap_listener.NO_LISTENER, zap_listener.OURS], accepts=True)
 		self.assertEqual(version, "2.17.0")
 		self.assertEqual(len(opener.requests), 1)
+
+	def test_a_self_connected_socket_is_not_a_listener(self):
+		zap, opener = self.make_zap(), FakeOpener()
+		version = self.wait(zap, opener, [zap_listener.NO_LISTENER, zap_listener.OURS], accepts=FakeSocket(self_connected=True))
+		self.assertEqual(version, "2.17.0")   # no refusal: it kept waiting
+		self.assertEqual(len(opener.requests), 1)
+		with self.assertRaises(Exception):   # and a real connection is still refused
+			self.wait(zap, FakeOpener(), [zap_listener.NO_LISTENER, zap_listener.NO_LISTENER], accepts=True)
+
+	def test_socket_errors_while_checking_mean_nothing_is_listening(self):
+		zap = self.make_zap()
+		broken = FakeSocket()
+		broken.getpeername = mock.Mock(side_effect=OSError("not connected"))
+		with mock.patch.object(zap_interface.socket, "create_connection", return_value=broken):
+			self.assertFalse(zap._AdaptZap__port_accepts_connections())
+		with mock.patch.object(zap_interface.socket, "create_connection", return_value=FakeSocket()):
+			self.assertTrue(zap._AdaptZap__port_accepts_connections())
 
 	def test_refused_connect_keeps_waiting_until_the_listener_is_ours(self):
 		zap, opener = self.make_zap(), FakeOpener()

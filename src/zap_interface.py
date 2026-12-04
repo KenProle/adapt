@@ -66,7 +66,7 @@ class AdaptZap():
 
 		# ZAP is started with -host 127.0.0.1, so connect there whatever the config says
 		self.host = "http://127.0.0.1"
-		if(self.args["zap_general"].get("host") != self.host):
+		if(not self.is_loopback_host(self.args["zap_general"].get("host"))):
 			print("ADAPT: WARNING: ignoring zap_general.host {!r}: ADAPT binds ZAP to 127.0.0.1 and connects there".format(self.args["zap_general"].get("host")), file=sys.stderr)
 		self.port = self.args["zap_general"]["port"]
 		self.api_key = self.args["zap_general"]["api_key"]
@@ -304,11 +304,24 @@ class AdaptZap():
 		return Exception("Something is listening on port {} (127.0.0.1), but ADAPT's ownership check can't see who "
 			"(this system's /proc/net/tcp doesn't list it for ZAP), so it won't send ZAP's API key.".format(self.port))
 
+	@staticmethod
+	def is_loopback_host(host):
+		"""Whether a configured zap_general.host is http://127.0.0.1 (a trailing
+		slash and the case of the scheme don't matter; a port or anything that
+		doesn't parse does)."""
+		try:
+			parts = urllib.parse.urlsplit(str(host))
+			return parts.scheme.lower() == "http" and parts.hostname == "127.0.0.1" and parts.port is None
+		except ValueError:
+			return False
+
 	def __port_accepts_connections(self):
 		# A plain connect, no data and no key: does anything accept connections there?
 		try:
-			with socket.create_connection(("127.0.0.1", int(self.port)), timeout=1):
-				return True
+			with socket.create_connection(("127.0.0.1", int(self.port)), timeout=1) as s:
+				# In the ephemeral port range Linux lets a socket connect to itself with
+				# nothing listening: that isn't a listener
+				return s.getsockname() != s.getpeername()
 		except OSError:
 			return False
 
