@@ -23,6 +23,7 @@ import os, sys, stat, contextlib, tempfile, time, datetime, logging, subprocess,
 from zapv2 import ZAPv2
 from aprint import aprint
 from progress import ProgressBar
+import zap_listener
 
 # A logout keyword as a word of its own in a URL path: logout, log-out,
 # log_out, logoff, signout, sign-off, ... in any case, either after a
@@ -63,7 +64,10 @@ class AdaptZap():
 		self.args = args
 		self.printer = aprint(self.args["adapt_general"]["verbose"], "zap_interface")
 
-		self.host = self.args["zap_general"]["host"]
+		# ZAP is started with -host 127.0.0.1, so connect there whatever the config says
+		self.host = "http://127.0.0.1"
+		if(not self.is_loopback_host(self.args["zap_general"].get("host"))):
+			print("ADAPT: WARNING: ignoring zap_general.host {!r}: ADAPT binds ZAP to 127.0.0.1 and connects there".format(self.args["zap_general"].get("host")), file=sys.stderr)
 		self.port = self.args["zap_general"]["port"]
 		self.api_key = self.args["zap_general"]["api_key"]
 		if(self.api_key is None):
@@ -272,21 +276,95 @@ class AdaptZap():
 			self.zap.context.exclude_from_context(context_name, logout)
 		return contextid
 
-	def __wait_for_api(self, version_url, opener, start):
+	def __warn_no_owner_check(self, why):
+		print("ADAPT: WARNING: not checking that the process listening on {}:{} is the ZAP ADAPT started ({}); "
+			"ZAP's API key goes to whatever listens there".format(self.host, self.port, why), file=sys.stderr)
+
+	def __launcher_exited_error(self):
+		return Exception("ZAP's launch command exited before ZAP was listening on 127.0.0.1:{} (ZAP exits like this when its port is "
+			"already taken), so ADAPT stopped rather than send ZAP's API key unchecked. zap_general.path must run ZAP in the "
+			"foreground, as zap.sh does.".format(self.port))
+
+	def __listener_refusal(self, state):
+		"""The error for a listener state that must stop ADAPT before it sends the
+		key: UNREADABLE, NOT_OURS, or (NO_LISTENER/UNAVAILABLE after something
+		accepted a connection) a listener the check can't see."""
+		if(state == zap_listener.UNREADABLE):
+			return Exception("ADAPT can't check who is listening on port {} because /proc/net/tcp or /proc/net/tcp6 can't be read, or has a line too long to be a real table row, "
+				"so it won't send ZAP's API key.".format(self.port))
+		if(state == zap_listener.NOT_OURS):
+			# Say why if the launcher has exited since the loop's poll
+			exit_code = self.p.poll()
+			if(exit_code is None):
+				return Exception("A process that ADAPT didn't start, or one it can't see as ZAP's, is listening on port {} (127.0.0.1). "
+					"ADAPT won't send ZAP's API key to it; stop that process and run ADAPT again.".format(self.port))
+			if(exit_code != 0):
+				return Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
+			return self.__launcher_exited_error()
+		return Exception("Something is listening on port {} (127.0.0.1), but ADAPT's ownership check can't see who "
+			"(this system's /proc/net/tcp doesn't list it for ZAP), so it won't send ZAP's API key.".format(self.port))
+
+	@staticmethod
+	def is_loopback_host(host):
+		"""Whether a configured zap_general.host is http://127.0.0.1 (a trailing
+		slash and the case of the scheme don't matter; a port or anything that
+		doesn't parse does)."""
+		try:
+			parts = urllib.parse.urlsplit(str(host))
+			return parts.scheme.lower() == "http" and parts.hostname == "127.0.0.1" and parts.port is None
+		except ValueError:
+			return False
+
+	def __port_accepts_connections(self):
+		# A plain connect, no data and no key: does anything accept connections there?
+		try:
+			with socket.create_connection(("127.0.0.1", int(self.port)), timeout=1) as s:
+				# In the ephemeral port range Linux lets a socket connect to itself with
+				# nothing listening: that isn't a listener
+				return s.getsockname() != s.getpeername()
+		except OSError:
+			return False
+
+	def __wait_for_api(self, version_req, opener, start):
 		next_report = 15
 		launcher_exited = False
+		check_owner = True
 		while(True):
 			exit_code = self.p.poll()
+			# Before the key goes anywhere: is whatever listens on our port the ZAP we started?
+			state = None
+			if(check_owner):
+				state = zap_listener.listener_state(self.port, self.p.pid)
+				if(state == zap_listener.UNAVAILABLE):
+					check_owner = False
+					self.__warn_no_owner_check("this system is not Linux, so there is no /proc/net/tcp to check")
 			if(exit_code is not None and not launcher_exited):
 				if(exit_code != 0):
 					raise Exception("ZAP exited during startup (exit code {}). Check that {} runs on its own and that Java 17+ is installed.".format(exit_code, self.zap_path))
-				# A launcher that starts ZAP in the background and exits 0:
-				# keep polling the API instead of treating it as a failure.
+				if(check_owner):
+					raise self.__launcher_exited_error()
+				# Only where the owner can't be checked (not Linux, e.g. macOS): a launcher that
+				# starts ZAP in the background and exits 0, so keep polling the API
 				launcher_exited = True
 				msg = "the ZAP launch command exited (code 0); assuming it started ZAP in the background. ADAPT can't stop that ZAP process itself."
 				print("ADAPT: "+msg, file=sys.stderr)
+			may_send = True
+			if(check_owner):
+				if(state in (zap_listener.UNREADABLE, zap_listener.NOT_OURS)):
+					raise self.__listener_refusal(state)
+				elif(state == zap_listener.NO_LISTENER):
+					may_send = False   # not listening yet: keep waiting, unless something is there that the check can't see
+					if(self.__port_accepts_connections()):
+						# ZAP may have bound the port since the check; look again
+						recheck = zap_listener.listener_state(self.port, self.p.pid)
+						if(recheck == zap_listener.OURS):
+							may_send = True
+						else:
+							raise self.__listener_refusal(recheck)
 			try:
-				with opener.open(version_url, timeout=2) as resp:
+				if(not may_send):
+					raise ConnectionError("not listening yet")
+				with opener.open(version_req, timeout=2) as resp:
 					return json.loads(resp.read().decode("utf-8"))["version"]
 			except urllib.error.HTTPError as e:
 				if(e.code in (400, 401, 403)):
@@ -353,6 +431,41 @@ class AdaptZap():
 				"(not e.g. /mnt/c in WSL).".format(zap_home, st.st_uid, stat.S_IMODE(st.st_mode)))
 		return zap_home
 
+	# ZAP config keys that set the address of its main proxy (its API listens there
+	# too). Matched exactly and case-sensitively (ZAP 2.17 matches the option names, -host and
+	# -config, case-insensitively, but the keys case-sensitively).
+	ZAP_ADDRESS_KEYS = ("network.localServers.mainProxy.address", "proxy.ip")
+
+	def __without_host_option(self, opts):
+		# ADAPT binds ZAP to 127.0.0.1 and connects there: a -host, or a -config that
+		# sets the main proxy address, in the opts would move ZAP (and the API key)
+		# elsewhere, so drop it, with its value. A -config with no value is dropped too,
+		# or ADAPT's own -configfile would become its value. Only the option names and
+		# the config key are printed, never other values.
+		kept = []
+		i = 0
+		while(i < len(opts)):
+			# The next token is the option's value only if it isn't another option
+			has_value = i+1 < len(opts) and not str(opts[i+1]).startswith("-")
+			name = str(opts[i]).lower()   # ZAP compares option names ignoring case
+			if(name == "-host"):
+				print("ADAPT: WARNING: ignoring -host in zap_general.opts: ADAPT binds ZAP to 127.0.0.1", file=sys.stderr)
+				i += 2 if has_value else 1
+				continue
+			if(name == "-config" and not has_value):
+				print("ADAPT: WARNING: ignoring -config with no value in zap_general.opts", file=sys.stderr)
+				i += 1
+				continue
+			if(name == "-config"):
+				key = str(opts[i+1]).partition("=")[0]
+				if(key in self.ZAP_ADDRESS_KEYS):
+					print("ADAPT: WARNING: ignoring -config {} in zap_general.opts: ADAPT binds ZAP to 127.0.0.1".format(key), file=sys.stderr)
+					i += 2
+					continue
+			kept.append(opts[i])
+			i += 1
+		return kept
+
 	def open(self):
 		self.printer.aprint("open zap daemon "+str(self.zap_path))
 		zap_home = self.__protect_zap_home()
@@ -361,7 +474,8 @@ class AdaptZap():
 			key_file = self.__write_api_key_file(zap_home)
 			# An argument list, not a shell command, so nothing in the path or
 			# opts is interpreted by a shell
-			zap_cmd = [self.zap_path] + list(self.zap_opts) + ["-configfile", key_file, "-port", str(self.port)]
+			opts = self.__without_host_option(list(self.zap_opts))
+			zap_cmd = [self.zap_path] + opts + ["-configfile", key_file, "-host", "127.0.0.1", "-port", str(self.port)]
 			try:
 				self.p = subprocess.Popen(zap_cmd, stdout=subprocess.DEVNULL)
 			except OSError as e:
@@ -370,10 +484,12 @@ class AdaptZap():
 
 			# Poll ZAP's API until it answers, instead of sleeping a fixed time:
 			# stop early if the ZAP process exits, and give up after a timeout.
-			version_url = "{}:{}/JSON/core/view/version/?{}".format(self.host, self.port, urllib.parse.urlencode({"apikey": self.api_key}))
+			# The key goes in a header, not the URL, so it isn't in any URL that gets logged or shown
+			version_url = "{}:{}/JSON/core/view/version/".format(self.host, self.port)
+			version_req = urllib.request.Request(version_url, headers={"X-ZAP-API-Key": self.api_key})
 			no_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 			start = time.monotonic()
-			version = self.__wait_for_api(version_url, no_proxy, start)
+			version = self.__wait_for_api(version_req, no_proxy, start)
 		except BaseException:
 			# Any failure while starting (including Ctrl-C or an unexpected
 			# reply) stops the ZAP we launched instead of leaving it running.

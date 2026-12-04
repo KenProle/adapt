@@ -82,7 +82,7 @@
             "/logout"
         ],
         "hidden": true,
-        "host": "http://localhost",
+        "host": "http://127.0.0.1",
         "opts": [
             "-dir",
             "/home/drew/Desktop/adapt/adapt/zap",

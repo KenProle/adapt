@@ -232,6 +232,9 @@ def get_config_defaults(contents):
 		if(p != "80"):
 			break
 	contents["zap_general"]["port"] = p
+	# ZAP is started with -host 127.0.0.1; connect to exactly that address ("localhost"
+	# can resolve to ::1), also when an older var/configuration.json says otherwise
+	contents["zap_general"]["host"] = "http://127.0.0.1"
 
 	return contents
 

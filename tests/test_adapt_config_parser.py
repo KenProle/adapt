@@ -52,6 +52,22 @@ class AdaptConfigParserTest(unittest.TestCase):
 			finally:
 				os.chdir(old_cwd)
 
+	def test_zap_host_is_forced_to_ipv4_loopback(self):
+		# also when an older var/configuration.json still says localhost
+		config_dir = os.path.dirname(here)
+		with open(os.path.join(config_dir, "var", "configuration.json")) as config_file:
+			contents = json.load(config_file)
+		contents["zap_general"]["host"] = "http://localhost"
+		with tempfile.TemporaryDirectory() as temp_dir:
+			shutil.copy(os.path.join(config_dir, "adapt.config"), temp_dir)
+			old_cwd = os.getcwd()
+			os.chdir(temp_dir)
+			try:
+				contents = adapt_config_parser.get_config_defaults(contents)
+			finally:
+				os.chdir(old_cwd)
+		self.assertEqual(contents["zap_general"]["host"], "http://127.0.0.1")
+
 	def test_ephemeral_zap_port_probe_binds_to_loopback(self):
 		with mock.patch.object(adapt_config_parser.socket, "socket") as make_socket:
 			sock = make_socket.return_value
